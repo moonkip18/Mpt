@@ -174,15 +174,6 @@ impl GroupController {
             }
         }
 
-        // Fetch avatars on this worker too, so the UI frame only reads disk.
-        let mut seen = std::collections::HashSet::new();
-        for member in &studying {
-            let url = member.avatar_url();
-            if seen.insert(url.clone()) {
-                self.repo.prefetch_avatar(&url);
-            }
-        }
-
         let mut guard = self.shared.lock().unwrap();
         guard.groups.studying = studying;
         guard.groups.active_counts = counts;

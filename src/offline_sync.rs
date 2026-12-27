@@ -31,6 +31,10 @@ pub enum OfflineCmd {
 /// the mode ends by itself and queued sessions go up.
 const PROBE_INTERVAL: StdDuration = StdDuration::from_secs(30);
 
+/// Automatic replay stops after this many failed attempts per session; an
+/// explicit sync (toggling offline mode off, signing in) still tries once.
+const MAX_RETRY_COUNT: i64 = 10;
+
 pub fn spawn_offline_thread(
     shared: Arc<Mutex<Shared>>,
     repo: Arc<OfflineSyncRepository>,
@@ -60,24 +64,26 @@ impl OfflineController {
         let mut next_probe = Instant::now() + PROBE_INTERVAL;
         loop {
             match rx.recv_timeout(PROBE_INTERVAL) {
-                Ok(OfflineCmd::Shutdown) => break,
-                Ok(cmd) => match cmd {
-                    OfflineCmd::Shutdown => break,
-                    OfflineCmd::LoadPending => self.load_pending(),
-                    OfflineCmd::Enqueue { subject_id, subject_title, start_at, stop_at, study_ms } => {
-                        let start = chrono::DateTime::from_timestamp_millis(start_at)
-                            .map(|d| d.with_timezone(&chrono::Local))
-                            .unwrap_or_else(chrono::Local::now);
-                        let stop = chrono::DateTime::from_timestamp_millis(stop_at)
-                            .map(|d| d.with_timezone(&chrono::Local))
-                            .unwrap_or_else(chrono::Local::now);
-                        self.repo.enqueue_session(subject_id, &subject_title, start, stop, study_ms);
-                        self.load_pending();
-                    }
-                    OfflineCmd::SyncNow => self.sync_now(),
-                    OfflineCmd::SetOffline(on) => self.set_offline(on),
-                    OfflineCmd::Probe => self.probe(),
-                },
+                Ok(OfflineCmd::Shutdown) => {
+                    // Persist the queue before leaving so a stop enqueued
+                    // right before shutdown is never lost.
+                    self.repo.flush_pending();
+                    break;
+                }
+                Ok(OfflineCmd::LoadPending) => self.load_pending(),
+                Ok(OfflineCmd::Enqueue { subject_id, subject_title, start_at, stop_at, study_ms }) => {
+                    let start = chrono::DateTime::from_timestamp_millis(start_at)
+                        .map(|d| d.with_timezone(&chrono::Local))
+                        .unwrap_or_else(chrono::Local::now);
+                    let stop = chrono::DateTime::from_timestamp_millis(stop_at)
+                        .map(|d| d.with_timezone(&chrono::Local))
+                        .unwrap_or_else(chrono::Local::now);
+                    self.repo.enqueue_session(subject_id, &subject_title, start, stop, study_ms);
+                    self.load_pending();
+                }
+                Ok(OfflineCmd::SyncNow) => self.sync_now(),
+                Ok(OfflineCmd::SetOffline(on)) => self.set_offline(on),
+                Ok(OfflineCmd::Probe) => self.probe(),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -127,8 +133,19 @@ impl OfflineController {
         }
         self.load_pending();
         if self.shared.lock().unwrap().offline.has_pending() {
-            self.sync_now();
+            self.sync_if_retries_left();
         }
+    }
+
+    /// Automatic replay with a retry cap: once every queued session has
+    /// failed `MAX_RETRY_COUNT` times, stop hammering the server on every
+    /// probe. An explicit `SyncNow` (toggle offline off, sign-in) still tries.
+    fn sync_if_retries_left(&self) {
+        let pending = self.shared.lock().unwrap().offline.pending_sessions.clone();
+        if !pending.is_empty() && pending.iter().all(|s| s.retry_count >= MAX_RETRY_COUNT) {
+            return;
+        }
+        self.sync_now();
     }
 
     fn load_pending(&self) {
@@ -177,5 +194,4 @@ impl OfflineController {
 pub fn kick_sync(tx: &Sender<OfflineCmd>) {
     let _ = tx.send(OfflineCmd::SyncNow);
     let _ = tx.send(OfflineCmd::LoadPending);
-    let _ = StdDuration::from_millis(0);
 }

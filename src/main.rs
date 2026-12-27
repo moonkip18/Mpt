@@ -76,8 +76,6 @@ pub struct MptApp {
     // Group switcher: selected group id and the dropdown's anchor rect.
     pub(crate) selected_group_id: Option<i64>,
     pub(crate) group_menu_rect: Option<egui::Rect>,
-    /// Cached avatar textures, keyed by CDN URL.
-    pub(crate) avatars: std::collections::HashMap<String, egui::TextureHandle>,
 
     // Login form.
     pub(crate) email: String,
@@ -96,6 +94,11 @@ pub struct MptApp {
     // Study-screen overlays.
     pub(crate) all_subjects_rect: Option<egui::Rect>,
     pub(crate) logout_requested: bool,
+    /// Non-blocking logout: when set, we're waiting for the timer to stop.
+    logout_stop_sent: Option<Instant>,
+    /// The worker actually picked the stop up; without this the first frame
+    /// after sending Stop would see `busy == false` and log out too early.
+    logout_saw_busy: bool,
     /// One-shot: replay the offline queue the first time the study screen shows.
     pub(crate) synced_on_entry: bool,
 
@@ -116,6 +119,9 @@ pub struct MptApp {
     /// "+ add subject" input state inside the all-subjects menu: Some(() while
     /// the input row is open.
     pub(crate) subject_creating: Option<String>,
+    /// Set while a created subject is in flight: (subject count and notice at
+    /// send time, when). The input stays open until the list or notice changes.
+    pub(crate) subject_create_pending: Option<(usize, Option<String>, Instant)>,
     pub(crate) subject_draft: String,
     /// YPT day-reset hour, copied for the UI's offline stats math.
     pub(crate) day_reset_hour: i64,
@@ -184,7 +190,6 @@ impl MptApp {
             group_tx,
             selected_group_id: None,
             group_menu_rect: None,
-            avatars: std::collections::HashMap::new(),
             email: String::new(),
             password: String::new(),
             obscure_password: true,
@@ -196,6 +201,8 @@ impl MptApp {
             restore_position: None,
             all_subjects_rect: None,
             logout_requested: false,
+            logout_stop_sent: None,
+            logout_saw_busy: false,
             synced_on_entry: false,
             closing: false,
             close_started: None,
@@ -206,6 +213,7 @@ impl MptApp {
             loaded_at: None,
             update,
             subject_creating: None,
+            subject_create_pending: None,
             subject_draft: String::new(),
             day_reset_hour: SettingsState::from_store(&store.lock().unwrap()).day_reset_hour,
         }
@@ -324,6 +332,25 @@ impl MptApp {
         }
     }
 
+    /// Teardown once a pending stop has settled (or the wait budget elapsed):
+    /// drop every piece of per-account UI state, then ask the workers to reset.
+    fn complete_logout(&mut self) {
+        self.logout_requested = false;
+        self.logout_stop_sent = None;
+        self.logout_saw_busy = false;
+        self.is_mini = false;
+        self.all_subjects_rect = None;
+        self.group_menu_rect = None;
+        self.selected_group_id = None;
+        self.subject_creating = None;
+        self.subject_create_pending = None;
+        self.subject_draft.clear();
+        self.synced_on_entry = false;
+        self.shutdown_timer();
+        let _ = self.group_tx.send(GroupCmd::Select(None));
+        let _ = self.auth_tx.send(AuthCmd::Logout);
+    }
+
     /// Window focus: refresh the day's totals as soon as the window comes back.
     fn handle_focus(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
@@ -395,28 +422,29 @@ impl eframe::App for MptApp {
             }
         }
 
-        // Sign-out requested from the subject panel.
-        if self.logout_requested {
-            self.logout_requested = false;
-            self.is_mini = false;
-            self.all_subjects_rect = None;
-            self.group_menu_rect = None;
-            self.selected_group_id = None;
-            self.avatars.clear();
-            self.synced_on_entry = false;
-            // Signing out must not throw away a live session: stop records it (or
-            // queues it offline), which needs a moment before the worker dies.
-            let live = {
-                let guard = self.shared.lock().unwrap();
-                guard.timer.is_running || guard.timer.is_resting
-            };
+        // Sign-out requested from the subject panel: non-blocking state machine
+        // so the frame never sleeps while a live session is stopped.
+        if self.logout_requested && self.logout_stop_sent.is_none() {
+            let live = self.shared.lock().unwrap().timer.has_session();
             if live {
                 self.send_timer(TimerCmd::Stop);
-                std::thread::sleep(Duration::from_millis(250));
+                self.logout_stop_sent = Some(Instant::now());
+                self.logout_saw_busy = false;
+            } else {
+                // No live session, complete logout immediately
+                self.complete_logout();
             }
-            self.shutdown_timer();
-            let _ = self.group_tx.send(GroupCmd::Select(None));
-            let _ = self.auth_tx.send(AuthCmd::Logout);
+        }
+        // Wait for stop to settle (non-blocking)
+        if let Some(sent_at) = self.logout_stop_sent {
+            let busy = self.shared.lock().unwrap().timer.busy;
+            self.logout_saw_busy |= busy;
+            let elapsed = sent_at.elapsed();
+            // Complete once the stop actually ran and finished, or after the
+            // 300 ms budget — the snapshot still holds whatever is in flight.
+            if (self.logout_saw_busy && !busy) || elapsed >= Duration::from_millis(300) {
+                self.complete_logout();
+            }
         }
 
         let (authenticated, loading) = {

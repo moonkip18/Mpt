@@ -106,19 +106,19 @@ impl ApiClient {
             .or_else(|| store.prefs_get_string(KEY_JWT_TOKEN).filter(|t| !t.is_empty()))
     }
 
-    fn auth_header(&self) -> String {
-        match self.token() {
-            Some(token) => format!("{JWT_PREFIX}{token}"),
-            None => "JWT".to_string(),
-        }
+    fn auth_header(&self) -> Option<String> {
+        self.token().map(|t| format!("{JWT_PREFIX}{t}"))
     }
 
     fn build_request(&self, method: reqwest::Method, url: &str) -> reqwest::blocking::RequestBuilder {
-        self.client
+        let mut req = self.client
             .request(method, url)
             .header("User-Agent", USER_AGENT)
-            .header("Content-Type", "application/json")
-            .header("Authorization", self.auth_header())
+            .header("Content-Type", "application/json");
+        if let Some(auth) = self.auth_header() {
+            req = req.header("Authorization", auth);
+        }
+        req
     }
 
     pub fn get(
@@ -141,10 +141,29 @@ impl ApiClient {
             .build_request(reqwest::Method::GET, url)
             .send()
             .map_err(classify_send_error)?;
-        if response.status().as_u16() >= 500 {
-            return Err(ApiError::Http(response.status().as_u16(), String::new()));
+        let status = response.status().as_u16();
+        // A 4xx is a failure too: a 404 avatar must not be cached as bytes.
+        if status >= 400 {
+            return Err(ApiError::Http(status, String::new()));
         }
         response.bytes().map(|b| b.to_vec()).map_err(|e| ApiError::Network(e.to_string()))
+    }
+
+    fn post_builder(
+        &self,
+        url: &str,
+        body: &Value,
+        is_form: bool,
+    ) -> reqwest::blocking::RequestBuilder {
+        if is_form {
+            let mut b = self.client.post(url).header("User-Agent", USER_AGENT);
+            if let Some(auth) = self.auth_header() {
+                b = b.header("Authorization", auth);
+            }
+            b.form(&serde_json::from_value::<std::collections::HashMap<String, String>>(body.clone()).unwrap_or_default())
+        } else {
+            self.build_request(reqwest::Method::POST, url).json(body)
+        }
     }
 
     pub fn post(
@@ -155,16 +174,21 @@ impl ApiClient {
         is_form: bool,
     ) -> Result<ApiResponse, ApiError> {
         let url = self.resolve_url(path, absolute_base);
-        let builder = if is_form {
-            self.client
-                .post(&url)
-                .header("User-Agent", USER_AGENT)
-                .header("Authorization", self.auth_header())
-                .form(&serde_json::from_value::<std::collections::HashMap<String, String>>(body.clone()).unwrap_or_default())
-        } else {
-            self.build_request(reqwest::Method::POST, &url).json(body)
-        };
-        self.send(builder)
+        self.send(self.post_builder(&url, body, is_form))
+    }
+
+    /// Same as `post`, with a tighter per-request timeout than the client's
+    /// 15 s default (used by the best-effort session restore).
+    pub fn post_with_timeout(
+        &self,
+        path: &str,
+        body: &Value,
+        absolute_base: Option<&str>,
+        is_form: bool,
+        timeout: Duration,
+    ) -> Result<ApiResponse, ApiError> {
+        let url = self.resolve_url(path, absolute_base);
+        self.send(self.post_builder(&url, body, is_form).timeout(timeout))
     }
 
     pub fn put(

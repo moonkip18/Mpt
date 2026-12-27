@@ -6,7 +6,7 @@
 //! keeps its width, and the clock stays optically centred.
 
 use eframe::egui::{
-    self, Align2, Color32, Id, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
+    self, Align2, Color32, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::groups::STRIP_SLOTS;
@@ -26,7 +26,8 @@ const CHIP_HEIGHT: f32 = 30.0;
 const BUTTON_HEIGHT: f32 = 42.0;
 const STAT_ROW_HEIGHT: f32 = 40.0;
 const GROUP_TAB_HEIGHT: f32 = 30.0;
-const GROUP_ROW_HEIGHT: f32 = 64.0;
+// 44 px avatar + name row + time row, plus the glow ring above/below.
+const GROUP_ROW_HEIGHT: f32 = 80.0;
 
 #[allow(deprecated)]
 fn sid(name: impl std::hash::Hash + std::fmt::Debug) -> Id {
@@ -397,6 +398,19 @@ fn all_subjects_menu(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, snap: &
         return;
     }
 
+    // A create request keeps the input row open until the timer thread
+    // reloads the subject list (or reports an error / the request times out),
+    // so a second submit cannot race the first one.
+    if let Some((before_len, before_notice, sent_at)) = &app.subject_create_pending {
+        if snap.timer.subjects.len() != *before_len
+            || snap.timer.notice != *before_notice
+            || sent_at.elapsed() >= std::time::Duration::from_secs(8)
+        {
+            app.subject_create_pending = None;
+            app.subject_creating = None;
+        }
+    }
+
     // Rows + hairline + add row. The add row grows into an input row.
     let adding = app.subject_creating.is_some();
     let rows = snap.timer.subjects.len() as f32;
@@ -484,35 +498,49 @@ fn all_subjects_menu(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, snap: &
                                     Vec2::new(ui.available_width(), 30.0),
                                     Sense::hover(),
                                 );
-                                let field_w = row.width() - 54.0;
-                                let response = egui::TextEdit::singleline(&mut app.subject_draft)
-                                    .desired_width(field_w)
-                                    .font(egui::FontSelection::FontId(font(12.5, fonts::UI)))
-                                    .text_color(INK)
-                                    .frame(egui::Frame::NONE)
-                                    .show(ui);
-                                response.response.request_focus();
-                                ui.painter().text(
-                                    Pos2::new(row.max.x - 8.0, row.center().y),
-                                    Align2::RIGHT_CENTER,
-                                    "↵",
-                                    font(12.0, fonts::UI),
-                                    INK_FAINT,
-                                );
-                                let title = app.subject_draft.trim().to_string();
-                                let submit =
-                                    ui.input(|i| i.key_pressed(egui::Key::Enter)) && !title.is_empty();
-                                let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                if submit {
-                                    app.send_timer(TimerCmd::CreateSubject(title));
-                                    app.subject_draft.clear();
-                                    // The input folds back into "+ add subject";
-                                    // the menu stays open so the new row is visible
-                                    // once the timer thread reloads the list.
-                                    app.subject_creating = None;
-                                } else if cancel {
-                                    app.subject_draft.clear();
-                                    app.subject_creating = None;
+                                if app.subject_create_pending.is_some() {
+                                    ui.painter().text(
+                                        Pos2::new(row.min.x + 8.0, row.center().y),
+                                        Align2::LEFT_CENTER,
+                                        "creating…",
+                                        font(12.0, fonts::MONO),
+                                        INK_FAINT,
+                                    );
+                                } else {
+                                    let field_w = row.width() - 54.0;
+                                    let response = egui::TextEdit::singleline(&mut app.subject_draft)
+                                        .desired_width(field_w)
+                                        .font(egui::FontSelection::FontId(font(12.5, fonts::UI)))
+                                        .text_color(INK)
+                                        .frame(egui::Frame::NONE)
+                                        .show(ui);
+                                    response.response.request_focus();
+                                    ui.painter().text(
+                                        Pos2::new(row.max.x - 8.0, row.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        "↵",
+                                        font(12.0, fonts::UI),
+                                        INK_FAINT,
+                                    );
+                                    let title = app.subject_draft.trim().to_string();
+                                    let submit =
+                                        ui.input(|i| i.key_pressed(egui::Key::Enter)) && !title.is_empty();
+                                    let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                    if submit {
+                                        app.send_timer(TimerCmd::CreateSubject(title));
+                                        app.subject_draft.clear();
+                                        // Keep the input row open (showing
+                                        // "creating…") until the timer thread
+                                        // reloads the list.
+                                        app.subject_create_pending = Some((
+                                            snap.timer.subjects.len(),
+                                            snap.timer.notice.clone(),
+                                            std::time::Instant::now(),
+                                        ));
+                                    } else if cancel {
+                                        app.subject_draft.clear();
+                                        app.subject_creating = None;
+                                    }
                                 }
                             } else {
                                 let (row, resp) = ui.allocate_exact_size(
@@ -1130,17 +1158,14 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
         INK_FAINT,
     );
 
-    // Selected group name, ellipsized into the room left of the chevron.
+    // Right-side furniture (live badge + dots) is laid out first so the name
+    // is ellipsized against the room actually left of it.
     let chevron_w = 18.0;
     let name_x = tab.min.x + 48.0;
-    let name_w = (tab.max.x - chevron_w - name_x).max(20.0);
-    let label = selected.map(|g| g.name.as_str()).unwrap_or("No group");
-    let name_galley = ellipsize(ui, label, font(12.0, fonts::UI_STRONG), INK, name_w);
-    ui.painter()
-        .galley(Pos2::new(name_x, tab.center().y - name_galley.size().y / 2.0), name_galley, INK);
+    let mut reserved_left = tab.max.x - chevron_w - 4.0;
+    let mut dot_x = reserved_left;
 
     // Active count for the selected group, plus one faint dot per other group.
-    let mut dot_x = tab.max.x - chevron_w - 10.0;
     let count = selected
         .and_then(|g| snap.groups.active_counts.get(&g.id).copied())
         .unwrap_or(0);
@@ -1149,12 +1174,14 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
         let g = ui
             .painter()
             .layout_no_wrap(badge, font(10.0, fonts::MONO), OK);
-        dot_x -= g.size().x + 8.0;
+        dot_x -= g.size().x;
         ui.painter().galley(
             Pos2::new(dot_x, tab.center().y - g.size().y / 2.0),
             g,
             OK,
         );
+        reserved_left = dot_x - 6.0;
+        dot_x = reserved_left;
     }
     for g in groups {
         if Some(g.id) == selected.map(|s| s.id) {
@@ -1164,7 +1191,16 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
         let live = snap.groups.active_counts.get(&g.id).copied().unwrap_or(0) > 0;
         ui.painter()
             .circle_filled(Pos2::new(dot_x, tab.center().y), 2.0, if live { OK } else { INK_FAINT });
+        reserved_left = reserved_left.min(dot_x - 4.0);
     }
+
+    // Selected group name, ellipsized into the room left of the chevron.
+    let name_w = (reserved_left - name_x).max(20.0);
+    let label = selected.map(|g| g.name.as_str()).unwrap_or("No group");
+    let name_galley = ellipsize(ui, label, font(12.0, fonts::UI_STRONG), INK, name_w);
+    ui.painter()
+        .galley(Pos2::new(name_x, tab.center().y - name_galley.size().y / 2.0), name_galley, INK);
+
     ui.painter().text(
         Pos2::new(tab.max.x - 2.0, tab.center().y),
         Align2::RIGHT_CENTER,
@@ -1174,102 +1210,244 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
     );
     resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.clicked() {
-        app.group_menu_rect = Some(tab);
+        // Clicking the tab toggles the switcher, so an open menu can also be
+        // dismissed from its own anchor.
+        app.group_menu_rect = if app.group_menu_rect.is_some() {
+            None
+        } else {
+            Some(tab)
+        };
     }
 
-    // Four slots for the people studying now in this group; keep their
-    // positions fixed so avatars do not jump when someone starts or stops.
-    let row_top = tab.bottom() + 10.0;
+    // Show members who studied today; only render slots that have data.
+    let studying: Vec<&GroupMemberModel> = snap.groups.studying.iter().take(STRIP_SLOTS).collect();
+    if studying.is_empty() {
+        // No one studied today - keep the reserved height and say so instead
+        // of drawing empty placeholder circles.
+        let empty_y = tab.bottom() + 8.0 + GROUP_ROW_HEIGHT * 0.5;
+        ui.painter().text(
+            Pos2::new(rect.center().x, empty_y),
+            Align2::CENTER_CENTER,
+            "No activity today",
+            font(11.0, fonts::UI),
+            INK_FAINT,
+        );
+        return;
+    }
+
+    let row_top = tab.bottom() + 8.0;
     let row = Rect::from_min_size(
         Pos2::new(rect.min.x, row_top),
         Vec2::new(rect.width(), GROUP_ROW_HEIGHT),
     );
-    let studying: Vec<&GroupMemberModel> = snap.groups.studying.iter().take(STRIP_SLOTS).collect();
-    let slot_w = row.width() / STRIP_SLOTS as f32;
-    let avatar_size = (slot_w - 12.0).min(38.0).max(24.0);
+    // Dynamic slot width based on how many members we have (up to 4)
+    let count = studying.len().min(STRIP_SLOTS);
+    let slot_w = row.width() / count as f32;
+    let avatar_size = (slot_w - 8.0).min(44.0).max(32.0);
 
-    for i in 0..STRIP_SLOTS {
+    // Animation time for effects
+    let time = ui.input(|i| i.time);
+
+    for (i, member) in studying.iter().enumerate() {
         let cell = Rect::from_min_size(
             Pos2::new(row.min.x + i as f32 * slot_w, row.min.y),
             Vec2::new(slot_w, row.height()),
         );
-        let Some(member) = studying.get(i) else {
-            // Empty slot: a quiet dashed-out circle, matching the paint order
-            // of the filled ones without pretending anyone is there.
-            ui.painter().circle_stroke(
-                Pos2::new(cell.center().x, row.min.y + avatar_size * 0.5 + 2.0),
-                avatar_size * 0.5,
-                Stroke::new(1.0, LINE),
-            );
-            continue;
-        };
 
         let cx = cell.center().x;
-        let avatar_y = row.min.y + avatar_size * 0.5 + 2.0;
-        let url = member.avatar_url();
-        if let Some(texture) = load_avatar(app, ui.ctx(), &url) {
-            let avatar_rect = Rect::from_center_size(
-                Pos2::new(cx, avatar_y),
-                Vec2::splat(avatar_size),
-            );
-            ui.painter().image(
-                texture.id(),
-                avatar_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        } else {
-            // While the avatar loads (or offline), draw the same dot Desky
-            // uses for a member without an image.
-            ui.painter().circle_filled(
-                Pos2::new(cx, avatar_y),
-                avatar_size * 0.5,
-                SURFACE_RAISED,
-            );
-            ui.painter().circle_stroke(
-                Pos2::new(cx, avatar_y),
-                avatar_size * 0.5,
-                Stroke::new(1.0, LINE_STRONG),
-            );
-        }
-        // Status dot at the avatar's lower-right: green if live, faint if just
-        // studied today but not currently in a session.
-        if member.is_active() {
-            ui.painter().circle_filled(
-                Pos2::new(cx + avatar_size * 0.38, avatar_y + avatar_size * 0.38),
-                3.0,
-                OK,
-            );
-        } else {
-            ui.painter().circle_stroke(
-                Pos2::new(cx + avatar_size * 0.38, avatar_y + avatar_size * 0.38),
-                2.5,
-                Stroke::new(1.0, INK_FAINT),
-            );
-        }
+        let avatar_y = row.min.y + avatar_size * 0.5 + 4.0;
+        let center = Pos2::new(cx, avatar_y);
 
+        // Draw the studicon character
+        draw_studicon(ui, center, avatar_size, member, time);
+
+        // Name below avatar
         let name = ellipsize(
             ui,
             &member.name,
-            font(10.5, fonts::UI),
+            font(10.0, fonts::UI),
             INK,
-            slot_w - 6.0,
+            slot_w - 4.0,
         );
         ui.painter().galley(
-            Pos2::new(
-                cx - name.size().x / 2.0,
-                row.min.y + avatar_size + 5.0,
-            ),
+            Pos2::new(cx - name.size().x / 2.0, row.min.y + avatar_size + 9.0),
             name,
             INK,
         );
-        let time = format_hm(member.study_ms);
-        let t_galley = ui
-            .painter()
-            .layout_no_wrap(time, font(10.0, fonts::MONO), INK_FAINT);
+
+        // Study time below name
+        let time_str = format_hm(member.study_ms);
+        let t_galley = ui.painter().layout_no_wrap(time_str, font(9.0, fonts::MONO), INK_FAINT);
         ui.painter().galley(
-            Pos2::new(cx - t_galley.size().x / 2.0, row.min.y + avatar_size + 20.0),
+            Pos2::new(cx - t_galley.size().x / 2.0, row.min.y + avatar_size + 22.0),
             t_galley,
+            INK_FAINT,
+        );
+    }
+
+    // Keep animating: live members pulse at full rate, the rest only blink on
+    // a slow cycle, so 10 fps is plenty when nobody is live.
+    if studying.iter().any(|m| m.is_active()) {
+        ui.ctx().request_repaint();
+    } else {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Draw a minimal studicon character - a cute, simple figure that represents
+/// a studying person. Style varies based on study time (more intense = more "on fire").
+fn draw_studicon(ui: &mut Ui, center: Pos2, size: f32, member: &GroupMemberModel, time: f64) {
+    let painter = ui.painter();
+    let is_live = member.is_active();
+    let hours = member.study_ms as f64 / 3_600_000.0;
+
+    // Intensity level based on study time (like YPT's poses)
+    let intensity = if hours >= 10.0 {
+        4 // explosion/fire
+    } else if hours >= 6.0 {
+        3 // intense
+    } else if hours >= 3.0 {
+        2 // working hard
+    } else if hours >= 1.0 {
+        1 // warming up
+    } else {
+        0 // just started
+    };
+
+    let r = size * 0.5;
+
+    // Glow effect for live members - pulsing ring
+    if is_live {
+        let pulse = ((time * 2.5).sin() * 0.5 + 0.5) as f32;
+        let glow_r = r + 4.0 + pulse * 3.0;
+        let glow_alpha = (60.0 + pulse * 50.0) as u8;
+
+        // Color based on intensity
+        let glow_base = match intensity {
+            4 => Color32::from_rgb(0xFF, 0x6B, 0x35), // orange fire
+            3 => Color32::from_rgb(0xFF, 0x8C, 0x42), // warm orange
+            _ => OK,
+        };
+        let glow_color = Color32::from_rgba_unmultiplied(glow_base.r(), glow_base.g(), glow_base.b(), glow_alpha);
+
+        painter.circle_stroke(center, glow_r, Stroke::new(2.0 + pulse, glow_color));
+
+        // Inner subtle glow
+        let inner_alpha = (30.0 + pulse * 20.0) as u8;
+        let inner_glow = Color32::from_rgba_unmultiplied(glow_base.r(), glow_base.g(), glow_base.b(), inner_alpha);
+        painter.circle_filled(center, r + 2.0, inner_glow);
+    }
+
+    // Body circle - raised when live, resting on the surface when not.
+    let body_color = if is_live { SURFACE_RAISED } else { SURFACE };
+    painter.circle_filled(center, r, body_color);
+    painter.circle_stroke(center, r, Stroke::new(1.0, LINE_STRONG));
+
+    // Face area (upper portion of circle)
+    let face_y = center.y - r * 0.15;
+
+    // Eyes - simple dots, blink occasionally
+    let blink_cycle = (time * 0.3).fract();
+    let is_blinking = blink_cycle > 0.95;
+    let eye_spread = r * 0.28;
+    let eye_y = face_y - r * 0.05;
+
+    if is_blinking {
+        // Closed eyes (happy lines)
+        let eye_w = r * 0.12;
+        painter.line_segment(
+            [Pos2::new(center.x - eye_spread - eye_w, eye_y), Pos2::new(center.x - eye_spread + eye_w, eye_y)],
+            Stroke::new(1.5, INK_DIM),
+        );
+        painter.line_segment(
+            [Pos2::new(center.x + eye_spread - eye_w, eye_y), Pos2::new(center.x + eye_spread + eye_w, eye_y)],
+            Stroke::new(1.5, INK_DIM),
+        );
+    } else {
+        // Open eyes
+        let eye_size = r * 0.08;
+        painter.circle_filled(Pos2::new(center.x - eye_spread, eye_y), eye_size, INK);
+        painter.circle_filled(Pos2::new(center.x + eye_spread, eye_y), eye_size, INK);
+    }
+
+    // Expression based on intensity
+    let mouth_y = face_y + r * 0.25;
+    match intensity {
+        4 => {
+            // Fire mode - determined expression, slight frown of concentration
+            let mouth_w = r * 0.15;
+            painter.line_segment(
+                [Pos2::new(center.x - mouth_w, mouth_y), Pos2::new(center.x + mouth_w, mouth_y)],
+                Stroke::new(1.5, INK_DIM),
+            );
+            // Fire particles above head
+            if is_live {
+                let fire_phase = ((time * 4.0).sin() * 0.5 + 0.5) as f32;
+                let fire_colors = [
+                    Color32::from_rgb(0xFF, 0x6B, 0x35),
+                    Color32::from_rgb(0xFF, 0x8C, 0x42),
+                    Color32::from_rgb(0xFF, 0xA5, 0x00),
+                ];
+                for (j, &color) in fire_colors.iter().enumerate() {
+                    let angle = (time * 3.0 + j as f64 * 2.1).sin() as f32 * 0.3;
+                    let fx = center.x + angle * r * 0.4 + (j as f32 - 1.0) * r * 0.25;
+                    let fy = center.y - r - 4.0 - fire_phase * 4.0 - j as f32 * 3.0;
+                    let fsize = (3.0 - j as f32) * (0.8 + fire_phase * 0.4);
+                    painter.circle_filled(Pos2::new(fx, fy), fsize, color);
+                }
+            }
+        }
+        3 => {
+            // Intense - focused, small determined mouth
+            painter.circle_filled(Pos2::new(center.x, mouth_y), r * 0.06, INK_DIM);
+        }
+        2 => {
+            // Working - slight smile
+            let smile_w = r * 0.18;
+            let points = [
+                Pos2::new(center.x - smile_w, mouth_y - r * 0.02),
+                Pos2::new(center.x, mouth_y + r * 0.06),
+                Pos2::new(center.x + smile_w, mouth_y - r * 0.02),
+            ];
+            painter.line_segment([points[0], points[1]], Stroke::new(1.5, INK_DIM));
+            painter.line_segment([points[1], points[2]], Stroke::new(1.5, INK_DIM));
+        }
+        1 => {
+            // Warming up - neutral/slight smile
+            let mouth_w = r * 0.12;
+            painter.line_segment(
+                [Pos2::new(center.x - mouth_w, mouth_y), Pos2::new(center.x + mouth_w, mouth_y + r * 0.03)],
+                Stroke::new(1.5, INK_DIM),
+            );
+        }
+        _ => {
+            // Just started - small neutral
+            painter.circle_filled(Pos2::new(center.x, mouth_y), r * 0.04, INK_FAINT);
+        }
+    }
+
+    // Sweat drops for high intensity (but not fire level)
+    if intensity == 2 || intensity == 3 {
+        if is_live {
+            let sweat_phase = ((time * 2.0).sin() * 0.5 + 0.5) as f32;
+            let sweat_y = face_y - r * 0.3 + sweat_phase * 2.0;
+            let sweat_alpha = (100.0 - sweat_phase * 50.0) as u8;
+            painter.circle_filled(
+                Pos2::new(center.x + r * 0.4, sweat_y),
+                2.0,
+                Color32::from_rgba_unmultiplied(0x87, 0xCE, 0xEB, sweat_alpha),
+            );
+        }
+    }
+
+    // Book/desk indicator at bottom for studying context
+    if is_live {
+        let desk_y = center.y + r * 0.6;
+        let desk_w = r * 0.5;
+        painter.rect_filled(
+            Rect::from_center_size(Pos2::new(center.x, desk_y), Vec2::new(desk_w, r * 0.12)),
+            1.0,
             INK_FAINT,
         );
     }
@@ -1285,15 +1463,29 @@ fn group_menu(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, snap: &Snap) {
         app.group_menu_rect = None;
         return;
     }
+
+    // Calculate menu width based on content (longest group name + padding)
+    let mut max_name_w: f32 = 0.0;
+    for group in groups {
+        let galley = ui.painter().layout_no_wrap(
+            group.name.clone(),
+            font(12.5, fonts::UI),
+            INK,
+        );
+        max_name_w = max_name_w.max(galley.size().x);
+    }
+    // dot (20) + name + padding (16) + optional "X studying" (~70)
+    let menu_width = (max_name_w + 106.0).min(280.0).max(140.0);
+
     let rows = groups.len() as f32;
-    let height = (rows * 34.0 + 12.0).min(300.0);
+    let height = (rows * 32.0 + 10.0).min(260.0);
     let below = anchor.bottom() + 4.0;
     let y = if below + height > ui.max_rect().max.y - 8.0 {
         (anchor.top() - height - 4.0).max(ui.max_rect().min.y + 4.0)
     } else {
         below
     };
-    let x = anchor.min.x.min(ui.max_rect().max.x - 244.0).max(ui.max_rect().min.x + 4.0);
+    let x = anchor.min.x.min(ui.max_rect().max.x - menu_width - 8.0).max(ui.max_rect().min.x + 4.0);
 
     let area = egui::Area::new(sid("mpt.group.menu"))
         .order(egui::Order::Foreground)
@@ -1302,53 +1494,84 @@ fn group_menu(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, snap: &Snap) {
             egui::Frame::new()
                 .fill(SURFACE_RAISED)
                 .stroke(Stroke::new(1.0, LINE_STRONG))
-                .corner_radius(2.0f32)
-                .inner_margin(egui::Margin::same(5))
+                .corner_radius(4.0f32)
+                .inner_margin(egui::Margin::same(4))
                 .show(ui, |ui| {
-                    ui.set_width(232.0);
+                    ui.set_width(menu_width);
                     egui::ScrollArea::vertical()
-                        .max_height(290.0)
-                        .auto_shrink([false, false])
+                        .max_height(250.0)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
+                            // The tab falls back to the first group when no
+                            // explicit selection exists; mark the same one here.
+                            let selected_id = snap
+                                .groups
+                                .selected_group(app.selected_group_id)
+                                .or_else(|| groups.first())
+                                .map(|g| g.id);
                             for group in groups {
                                 let (row, resp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), 34.0),
+                                    Vec2::new(ui.available_width(), 32.0),
                                     Sense::click(),
                                 );
-                                let selected = snap.groups.selected_group(app.selected_group_id)
-                                    .is_some_and(|s| s.id == group.id);
-                                if resp.hovered() || selected {
-                                    ui.painter()
-                                        .rect_filled(row, 2.0, if selected { SURFACE_RAISED } else { SURFACE });
+                                let selected = selected_id == Some(group.id);
+
+                                // Smooth hover animation
+                                let hover_t = ui.ctx().animate_bool_with_time(
+                                    sid(("mpt.group.row.hover", group.id)),
+                                    resp.hovered(),
+                                    0.1,
+                                );
+                                if hover_t > 0.01 || selected {
+                                    let bg = if selected {
+                                        mix(SURFACE, SURFACE_RAISED, 0.5)
+                                    } else {
+                                        mix(Color32::TRANSPARENT, SURFACE, hover_t)
+                                    };
+                                    ui.painter().rect_filled(row, 3.0, bg);
                                 }
+
                                 let live = snap.groups.active_counts.get(&group.id).copied().unwrap_or(0);
+                                // Live indicator dot
                                 ui.painter().circle_filled(
-                                    Pos2::new(row.min.x + 9.0, row.center().y),
-                                    2.5,
+                                    Pos2::new(row.min.x + 10.0, row.center().y),
+                                    3.0,
                                     if live > 0 { OK } else { INK_FAINT },
                                 );
+
+                                // Group name
+                                let name_max_w = row.width() - if live > 0 { 90.0 } else { 28.0 };
                                 let name = ellipsize(
                                     ui,
                                     &group.name,
-                                    font(12.5, fonts::UI),
+                                    font(12.0, fonts::UI),
                                     if selected { INK } else { INK_DIM },
-                                    row.width() - 76.0,
+                                    name_max_w,
                                 );
                                 ui.painter().galley(
-                                    Pos2::new(row.min.x + 20.0, row.center().y - name.size().y / 2.0),
+                                    Pos2::new(row.min.x + 22.0, row.center().y - name.size().y / 2.0),
                                     name,
                                     if selected { INK } else { INK_DIM },
                                 );
+
+                                // Live count badge
                                 if live > 0 {
-                                    ui.painter().text(
-                                        Pos2::new(row.max.x - 8.0, row.center().y),
-                                        Align2::RIGHT_CENTER,
-                                        format!("{live} studying"),
-                                        font(10.0, fonts::MONO),
+                                    let badge = format!("{live} live");
+                                    let badge_galley = ui.painter().layout_no_wrap(
+                                        badge,
+                                        font(9.5, fonts::MONO),
+                                        OK,
+                                    );
+                                    ui.painter().galley(
+                                        Pos2::new(row.max.x - badge_galley.size().x - 8.0, row.center().y - badge_galley.size().y / 2.0),
+                                        badge_galley,
                                         OK,
                                     );
                                 }
-                                resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
                                 if resp.clicked() {
                                     app.selected_group_id = Some(group.id);
                                     let _ = app.group_tx.send(crate::groups::GroupCmd::Select(Some(group.id)));
@@ -1373,67 +1596,6 @@ fn group_menu(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, snap: &Snap) {
     }
 }
 
-/// Avatar images come from the YPT CDN. Cache them for the lifetime of the app
-/// (one texture per URL, ~4 per group) so polling never re-decodes them.
-fn load_avatar(app: &mut MptApp, ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
-    if let Some(tex) = app.avatars.get(url) {
-        return Some(tex.clone());
-    }
-    // Only load when the CDN bytes are already available; the worker thread
-    // fetches them off the UI thread, so a frame never blocks on the network.
-    let bytes = crate::store::avatar_cache_get(url)?;
-    let image = load_rgba_image(&bytes)?;
-    let tex = ctx.load_texture(
-        format!("avatar:{url}"),
-        image,
-        egui::TextureOptions::LINEAR,
-    );
-    app.avatars.insert(url.to_string(), tex.clone());
-    Some(tex)
-}
-
-fn load_rgba_image(bytes: &[u8]) -> Option<egui::ColorImage> {
-    // Studicons are PNG; custom profile photos are JPEG. For JPEG, ask egui
-    // to decode the bytes with its own image loader (PNG is handled below).
-    if bytes.starts_with(&[0xFF, 0xD8]) {
-        return decode_jpeg_via_egui(bytes);
-    }
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let (w, h) = (info.width as usize, info.height as usize);
-    let rgba: Vec<u8> = match info.color_type {
-        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
-        png::ColorType::Rgb => buf[..info.buffer_size()]
-            .chunks(3)
-            .flat_map(|c| [c[0], c[1], c[2], 255])
-            .collect(),
-        png::ColorType::Grayscale => buf[..info.buffer_size()]
-            .iter()
-            .flat_map(|g| [*g, *g, *g, 255])
-            .collect(),
-        png::ColorType::GrayscaleAlpha => buf[..info.buffer_size()]
-            .chunks(2)
-            .flat_map(|c| [c[0], c[0], c[0], c[1]])
-            .collect(),
-        png::ColorType::Indexed => {
-            let mut out = vec![0u8; w * h * 4];
-            reader.next_frame(&mut out).ok()?;
-            return Some(egui::ColorImage::from_rgba_unmultiplied([w, h], &out));
-        }
-    };
-    Some(egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba))
-}
-
-/// Custom profile photos on YPT's CDN are JPEG; decode them with `image`
-/// (already in the dependency tree through eframe) into an owned ColorImage.
-fn decode_jpeg_via_egui(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    Some(egui::ColorImage::from_rgba_unmultiplied([w, h], img.as_raw()))
-}
-
 fn ellipsize(
     ui: &Ui,
     text: &str,
@@ -1445,17 +1607,27 @@ fn ellipsize(
     if galley.size().x <= max_w {
         return galley;
     }
+    // Binary search for the longest prefix that fits with the ellipsis. The
+    // width grows with the prefix, so the loop is O(log n) layouts instead of
+    // one per dropped character (long names sit in the 30s poll path).
     let chars: Vec<char> = text.chars().collect();
-    let mut n = chars.len();
-    while n > 1 {
-        n -= 1;
-        let shorter: String = chars[..n].iter().collect::<String>() + "…";
+    let mut low = 0usize;
+    let mut high = chars.len().saturating_sub(1);
+    let mut best: Option<std::sync::Arc<egui::text::Galley>> = None;
+    while low <= high {
+        let mid = (low + high) / 2;
+        let shorter: String = chars[..mid].iter().collect::<String>() + "…";
         let g = ui.painter().layout_no_wrap(shorter, font_id.clone(), color);
         if g.size().x <= max_w {
-            return g;
+            best = Some(g);
+            low = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            high = mid - 1;
         }
     }
-    ui.painter().layout_no_wrap("…".to_string(), font_id, color)
+    best.unwrap_or_else(|| ui.painter().layout_no_wrap("…".to_string(), font_id, color))
 }
 
 // ----------------------------------------------------------------- mini player
@@ -1489,24 +1661,7 @@ fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
         .as_ref()
         .map(|s| s.title.clone())
         .unwrap_or_else(|| "No subject".to_string());
-    let chars: Vec<char> = title.chars().collect();
-    let mut subject_galley = ui
-        .painter()
-        .layout_no_wrap(title.clone(), font(11.0, fonts::UI), INK_DIM);
-    if subject_galley.size().x > max_text_w && chars.len() > 1 {
-        let mut n = chars.len();
-        while n > 1 {
-            n -= 1;
-            let shorter: String = chars[..n].iter().collect::<String>() + "…";
-            let g = ui
-                .painter()
-                .layout_no_wrap(shorter, font(11.0, fonts::UI), INK_DIM);
-            if g.size().x <= max_text_w {
-                subject_galley = g;
-                break;
-            }
-        }
-    }
+    let subject_galley = ellipsize(ui, &title, font(11.0, fonts::UI), INK_DIM, max_text_w);
 
     // The clock, tightened by the original's -1.5 letter spacing.
     let mut clock_job = egui::text::LayoutJob::simple(

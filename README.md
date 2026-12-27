@@ -12,14 +12,22 @@ Dark, hairline-ruled, one red accent.
 
 ## What it does
 
-Four things, on purpose:
+Five things, on purpose:
 
 1. **Timer** — start / pause (rest) / stop, written to YPT with `POST /study/start`, `POST /study/stop` and `POST /study/study-plan/rest`. A session snapshots itself to disk, so a crash or a restart restores it instead of losing the time.
 2. **Subjects** — the same subject list as the account, with colours. Pick one with a click before starting; the strip shows as many chips as fit and the `›` control lists all of them, with today's time beside each. While a session is running the list is locked, so a stray click cannot move minutes to the wrong subject.
 3. **Today by subject** — the right-hand panel is always visible: every subject studied today with its hours, a thin bar sized against your biggest subject, and the live remainder of a running session folded in. Sessions logged on the phone count too, not just the ones started here.
 4. **Offline queue** — a stop that cannot reach YPT is saved locally and replayed later — on the next sign-in, or with the *sync now* link in the panel. A duplicate guard asks the server whether that session is already there before posting, so a lost response does not become a double entry.
+5. **Group presence** — the lower part of the right panel shows the top 4 members of the selected group by **today's study time**, not only people who are live right now. Each member gets a procedural **studicon** character (a small drawn figure whose expression and energy grow with hours studied, with blinking eyes and a pulsing glow while they are studying), plus their name and today's time. A group switcher menu lets you pick among your groups (auto-sized to the group names, with a live count badge and a dot per other group); the panel shows `No activity today` when nobody in the group has studied yet. Presence refreshes every 30 seconds and pauses while offline.
 
 Plus a **mini player**: the same window, shrunk to 360×148 and pinned on top, with subject, clock and the two actions that matter.
+
+## What's new in 1.2
+
+- Group presence reached the study screen with the studicon avatar strip, live indicators, group switcher dropdown and an empty-state placeholder.
+- Sign-out no longer blocks the UI thread while stopping a live session.
+- Offline queue persistence, token expiry handling, timer rest/rollover/snapshot edge cases and update rollback were hardened.
+- Visual polish: smooth hover/menu transitions, faster long-name ellipsizing, and the mini player shares the same ellipsis helper.
 
 ## How the numbers stay honest
 
@@ -33,7 +41,7 @@ Plus a **mini player**: the same window, shrunk to 360×148 and pinned on top, w
 
 ## Install
 
-Grab `Mpt-windows-x64.zip` from the [releases page](https://github.com/moonkip18/Mpt/releases), unzip it anywhere, run `mpt.exe`. Settings and the session snapshot live in `%APPDATA%\Mpt`; delete that folder to reset the app. If it ever closes on its own, `%APPDATA%\Mpt\crash.log` holds the reason.
+Grab one of the assets from the [releases page](https://github.com/moonkip18/Mpt/releases): `Mpt-windows-x64.zip` (portable zip), `Mpt.exe` (bare executable, also what the in-app updater downloads), or `Mpt-Setup-<version>.exe` (per-user installer). Unzip the archive anywhere and run `mpt.exe`. Settings and the session snapshot live in `%APPDATA%\Mpt`; delete that folder to reset the app. If it ever closes on its own, `%APPDATA%\Mpt\crash.log` holds the reason.
 
 ## Build
 
@@ -59,21 +67,24 @@ Without it the Google button is hidden; e-mail and password always works.
 
 | File | Job |
 | --- | --- |
-| `src/main.rs` | window, frame loop, resize edges, closing the app cleanly |
+| `src/main.rs` | window, frame loop, resize edges, closing and sign-out teardown |
 | `src/ui/` | login screen, study screen, mini player |
 | `src/timer.rs` | the session state machine, on its own thread |
-| `src/repositories/` | the YPT calls: auth, subjects, timer, offline queue |
+| `src/groups.rs` | group presence polling, on its own thread |
+| `src/repositories/` | the YPT calls: auth, subjects, timer, offline queue, groups |
 | `src/daily_stats.rs` | turning `/logs/day` into per-subject totals |
 | `src/state.rs` | one shared snapshot the UI and the workers both read |
+| `src/updater.rs` | quiet GitHub Release check, download and self-swap |
 | `src/background.rs` | the quiet drifting backdrop |
 | `src/store.rs` | `%APPDATA%\Mpt` — prefs, session snapshot, crash log |
 
-Network work never runs on the UI thread: auth, the timer, and the offline queue each own a worker that reports back through the shared snapshot.
+Network work never runs on the UI thread: auth, the timer, group presence, and the offline queue each own a worker that reports back through the shared snapshot.
 
 ## Known limits
 
 - YPT's API is private and undocumented, so a server change can break the client.
 - Phone → PC session mirroring is read-only on purpose. Adopting a session that started on the phone and then stopping it would make YPT count those minutes twice, so you get a `PHONE LIVE` badge and live totals instead.
-- No auto-update, no tray icon, no second-instance forwarding.
+- No tray icon, no second-instance forwarding.
+- Group presence is read-only and capped at the top 4 members of one group at a time; avatars are local drawings, not YPT's CDN images.
 
 Unofficial client. Not affiliated with Yeolpumta.

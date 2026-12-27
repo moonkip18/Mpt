@@ -512,7 +512,7 @@ fn put_field(
     hint: &str,
     value: &mut String,
     password: bool,
-    enabled: bool,
+    busy: bool,
     id: Id,
 ) -> egui::Response {
     let frame = egui::Frame::new()
@@ -520,17 +520,18 @@ fn put_field(
         .stroke(Stroke::new(1.0, LINE))
         .corner_radius(3.0f32)
         .inner_margin(egui::Margin::symmetric(14, 14));
-    let mut edit = egui::TextEdit::singleline(value)
+    let edit = egui::TextEdit::singleline(value)
         .id(id)
         .hint_text(hint)
         .password(password)
         .frame(frame)
         .font(egui::FontSelection::FontId(font(14.0, fonts::UI)))
         .text_color(INK)
-        .desired_width(f32::INFINITY);
-    if !enabled {
-        edit = edit.lock_focus(true);
-    }
+        .desired_width(f32::INFINITY)
+        // Freeze the fields while the sign-in request is in flight. The old
+        // `lock_focus(true)` only toggled Tab-to-indent (egui's lock_focus is
+        // an event-filter switch, not an input lock).
+        .interactive(!busy);
     let resp = ui.put(rect, edit);
     // Hairline only while the field is focused — the frame's own stroke is the
     // resting look, same as the Flutter fields this mirrors.

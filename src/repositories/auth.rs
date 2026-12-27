@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::api::{ApiClient, ApiError};
+use crate::api::{ApiClient, ApiError, ApiResponse};
 use crate::constants::{
     CREATE_EMAIL_ACCOUNT, DEFAULT_LANGUAGE, EXIST_USERNAME, NICKNAME_CHANGE, RELOAD_INFO,
     SIGN_IN_JWT, SOCIAL_SIGN_UP_JWT, SPLASH_LOGIN, UNREGISTER,
@@ -181,6 +181,9 @@ impl AuthRepository {
         if resp.data.get("s").and_then(Value::as_bool).unwrap_or(false) {
             Some(resp.data)
         } else {
+            // The server explicitly rejected the session: drop the stored
+            // token so the app stops retrying with a dead one forever.
+            self.delete_token();
             None
         }
     }
@@ -527,12 +530,21 @@ impl AuthRepository {
             }
         }
 
-        // Server refresh (4s budget, best effort).
-        if let Some(splash) = self
-            .with_client_timeout(
-                |c| c.post(SPLASH_LOGIN, &self.splash_body(2), None, false),
-                std::time::Duration::from_secs(4),
-            )
+        // Server refresh (4s budget, best effort). An explicit rejection means
+        // the stored token is dead: clear it and refuse the cached session so
+        // the next launch shows the login instead of retrying forever.
+        let splash_resp = self.post_with_timeout(
+            SPLASH_LOGIN,
+            &self.splash_body(2),
+            std::time::Duration::from_secs(4),
+        );
+        if let Ok(resp) = &splash_resp {
+            if resp.data.get("s").and_then(Value::as_bool) == Some(false) {
+                self.delete_token();
+                return None;
+            }
+        }
+        if let Some(splash) = splash_resp
             .ok()
             .filter(|r| r.data.get("s").and_then(Value::as_bool).unwrap_or(false))
             .map(|r| r.data)
@@ -606,8 +618,9 @@ impl AuthRepository {
 
         // Second refresh pass: reload/info (3s budget).
         let body = serde_json::json!({ "pv": 2, "cd": {} });
-        if let Ok(resp) = self.with_client_timeout(
-            |c| c.post(RELOAD_INFO, &body, None, false),
+        if let Ok(resp) = self.post_with_timeout(
+            RELOAD_INFO,
+            &body,
             std::time::Duration::from_secs(3),
         ) {
             if resp.data.get("s").and_then(Value::as_bool).unwrap_or(false) {
@@ -686,13 +699,16 @@ impl AuthRepository {
         })
     }
 
-    fn with_client_timeout<F, T>(&self, f: F, _timeout: std::time::Duration) -> Result<T, ApiError>
-    where
-        F: FnOnce(&ApiClient) -> Result<T, ApiError>,
-    {
-        // The reqwest client already carries the 15s cap; the Dart caller's
-        // tighter budgets are advisory here (they keep a spinner from hanging).
-        self.with_client(f)
+    /// POST with a tighter per-request timeout than the client's 15 s default,
+    /// so the restore pass never hangs a launch on one slow endpoint.
+    fn post_with_timeout(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: std::time::Duration,
+    ) -> Result<ApiResponse, ApiError> {
+        let client = self.api.lock().unwrap();
+        client.post_with_timeout(path, body, None, false, timeout)
     }
 
     pub fn change_nickname(&self, nickname: &str) -> bool {

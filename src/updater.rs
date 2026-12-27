@@ -222,7 +222,18 @@ pub fn apply(state: UpdateShared) {
         set(&state, UpdateState::Failed("could not place the new exe".into()));
         return;
     }
-    let _ = std::process::Command::new(&exe).spawn();
+    if let Err(e) = std::process::Command::new(&exe).spawn() {
+        // The running exe is at `.old` and the staged copy at `exe`. Roll back
+        // so the app still starts next time, and surface the failure.
+        if std::fs::remove_file(&exe).is_ok() {
+            let _ = std::fs::rename(&old_path, &exe);
+        }
+        set(
+            &state,
+            UpdateState::Failed(format!("could not start the new version: {e}")),
+        );
+        return;
+    }
     std::process::exit(0);
 }
 

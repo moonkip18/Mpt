@@ -30,13 +30,21 @@ impl OfflineSyncRepository {
     }
 
     pub fn get_pending_sessions(&self) -> Vec<OfflineSessionModel> {
-        let Ok(store) = self.store.lock() else { return vec![]; };
-        store
-            .prefs_get_string_list(STORAGE_KEY)
-            .iter()
-            .filter_map(|item| serde_json::from_str::<Value>(item).ok())
-            .map(|v| OfflineSessionModel::from_json(&v))
-            .collect()
+        let Ok(store) = self.store.lock() else {
+            eprintln!("offline sync: store mutex poisoned while reading the queue");
+            return vec![];
+        };
+        read_sessions(&store)
+    }
+
+    /// Re-serialize and flush whatever is on disk (used on orderly shutdown).
+    pub fn flush_pending(&self) {
+        let Ok(mut store) = self.store.lock() else {
+            eprintln!("offline sync: store mutex poisoned while flushing the queue");
+            return;
+        };
+        let current = read_sessions(&store);
+        write_sessions(&mut store, &current);
     }
 
     pub fn enqueue_session(
@@ -58,15 +66,23 @@ impl OfflineSyncRepository {
             retry_count: 0,
             last_error: None,
         };
-        let mut current = self.get_pending_sessions();
+        let Ok(mut store) = self.store.lock() else {
+            eprintln!("offline sync: store mutex poisoned while enqueuing a session");
+            return;
+        };
+        let mut current = read_sessions(&store);
         current.push(new_session);
-        self.persist(&current);
+        write_sessions(&mut store, &current);
     }
 
     pub fn remove_session(&self, id: &str) {
-        let mut current = self.get_pending_sessions();
+        let Ok(mut store) = self.store.lock() else {
+            eprintln!("offline sync: store mutex poisoned while removing a session");
+            return;
+        };
+        let mut current = read_sessions(&store);
         current.retain(|s| s.id != id);
-        self.persist(&current);
+        write_sessions(&mut store, &current);
     }
 
     /// Replays the queue, skipping stops the server already has.
@@ -78,7 +94,6 @@ impl OfflineSyncRepository {
 
         let mut synced: i64 = 0;
         let mut failed: i64 = 0;
-        let mut remaining_list: Vec<OfflineSessionModel> = Vec::new();
 
         for session in pending {
             let start_at = DateTime::from_timestamp_millis(session.start_at)
@@ -97,6 +112,9 @@ impl OfflineSyncRepository {
             );
             if already_there {
                 synced += 1;
+                // Remove only this id from the fresh on-disk queue, so a stop
+                // enqueued meanwhile by the timer thread is never clobbered.
+                self.remove_session(&session.id);
                 continue;
             }
 
@@ -107,38 +125,58 @@ impl OfflineSyncRepository {
                 session.study_ms,
                 start_at,
             ) {
-                Ok(Some(_)) => synced += 1,
+                Ok(Some(_)) => {
+                    synced += 1;
+                    // Persist after every successful send: a crash mid-sync must
+                    // not resurrect sessions the server already accepted.
+                    self.remove_session(&session.id);
+                }
                 Ok(None) => {
                     failed += 1;
-                    remaining_list.push(session.copy_with(
-                        Some(session.retry_count + 1),
-                        Some(Some(tr_msg(
+                    self.mark_failed(
+                        &session.id,
+                        session.retry_count + 1,
+                        tr_msg(
                             "sync_server_rejected",
                             None,
                             Some("Servidor rejeitou sessão"),
-                        ))),
-                    ));
+                        ),
+                    );
                 }
                 Err(e) => {
                     failed += 1;
-                    remaining_list.push(session.copy_with(
-                        Some(session.retry_count + 1),
-                        Some(Some(e.to_string())),
-                    ));
+                    self.mark_failed(&session.id, session.retry_count + 1, e.to_string());
                 }
             }
         }
 
-        self.persist(&remaining_list);
+        let remaining = self.get_pending_sessions().len() as i64;
         SyncResult {
             total_synced: synced,
             total_failed: failed,
-            remaining: remaining_list.len() as i64,
+            remaining,
         }
     }
 
+    /// Update one queued session in place (retry count + last error),
+    /// leaving every other entry (including newly enqueued ones) untouched.
+    fn mark_failed(&self, id: &str, retry_count: i64, error: String) {
+        let Ok(mut store) = self.store.lock() else {
+            eprintln!("offline sync: store mutex poisoned while updating a session");
+            return;
+        };
+        let mut current = read_sessions(&store);
+        if let Some(item) = current.iter_mut().find(|s| s.id == id) {
+            *item = item.copy_with(Some(retry_count), Some(Some(error)));
+        }
+        write_sessions(&mut store, &current);
+    }
+
     pub fn clear_queue(&self) {
-        let Ok(mut store) = self.store.lock() else { return; };
+        let Ok(mut store) = self.store.lock() else {
+            eprintln!("offline sync: store mutex poisoned while clearing the queue");
+            return;
+        };
         store.prefs_remove(STORAGE_KEY);
         store.flush();
     }
@@ -150,14 +188,22 @@ impl OfflineSyncRepository {
             .fetch_daily_log_dl(None)
             .is_ok()
     }
+}
 
-    fn persist(&self, sessions: &[OfflineSessionModel]) {
-        let Ok(mut store) = self.store.lock() else { return; };
-        let encoded: Vec<String> = sessions
-            .iter()
-            .map(|s| serde_json::to_string(&s.to_json()).unwrap_or_default())
-            .collect();
-        store.prefs_set_string_list(STORAGE_KEY, &encoded);
-        store.flush();
-    }
+fn read_sessions(store: &Store) -> Vec<OfflineSessionModel> {
+    store
+        .prefs_get_string_list(STORAGE_KEY)
+        .iter()
+        .filter_map(|item| serde_json::from_str::<Value>(item).ok())
+        .map(|v| OfflineSessionModel::from_json(&v))
+        .collect()
+}
+
+fn write_sessions(store: &mut Store, sessions: &[OfflineSessionModel]) {
+    let encoded: Vec<String> = sessions
+        .iter()
+        .map(|s| serde_json::to_string(&s.to_json()).unwrap_or_default())
+        .collect();
+    store.prefs_set_string_list(STORAGE_KEY, &encoded);
+    store.flush();
 }

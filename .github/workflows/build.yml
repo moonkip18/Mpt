@@ -65,12 +65,21 @@ jobs:
             Mpt.exe
             Mpt-Setup-*.exe
           body: |
-            This is version 1.0 — the desktop client is complete. Everything before it was the build-up.
+            This is version 1.2 — the group presence update.
 
             Added:
-            - Offline mode. When the internet drops (or you turn it on from the small line under the list), the timer keeps running without calling YPT. Stops are saved with their real times and everything goes up automatically the moment the connection is back — sessions from previous days included.
-            - Subjects can be created right in the app: subject menu (›), "+ add subject" at the bottom, type a name, Enter. It is created on YPT exactly like on your phone — same servers, same colour palette — so it shows up everywhere, and it works while a session is running.
+            - Group presence panel on the study screen: the top 4 members of the selected group by today's study time, each with a procedural studicon avatar (expression and energy grow with hours studied; live members get a pulsing ring), name and today's time.
+            - Group switcher dropdown: auto-sizes to the group names, shows a live count badge, a dot per other group, and closes on an outside click or by clicking the group tab again.
+            - "No activity today" placeholder instead of empty placeholder circles when nobody in the group has studied yet.
+            - Hover/menu animations, faster long-name ellipsizing, and the mini player now uses the same ellipsis helper.
 
-            Fixed Bug:
-            - "+ add subject" ignored clicks while a session was running and said nothing. Creating now works at any time; only selecting a different subject waits for the timer to stop.
-            - The internal subject-creation path could crash the timer thread instead of showing an error.
+            Fixed:
+            - Sign-out no longer sleeps the UI thread while stopping a live session; the stop completes through a non-blocking state machine.
+            - Offline queue is persisted after every successful sync, so a crash mid-sync cannot lose or duplicate sessions; automatic retries stop after 10 failures per session.
+            - Splash-login rejection now clears the stored token so restore stops retrying a dead session forever.
+            - Avatar downloads treat 4xx responses as errors.
+            - Timer: rest duration is computed fresh from timestamps, day rollover refreshes stats before clearing, and snapshots older than 24 h are rejected.
+            - Updater: if launching the new exe fails, the old exe is restored and the failure is shown.
+            - Login fields are disabled while sign-in is in flight; creating a subject keeps the input row open until the subject list updates.
+
+            Assets: Mpt-windows-x64.zip (portable), Mpt.exe (used by the in-app updater), and Mpt-Setup-1.2.0.exe (per-user installer).

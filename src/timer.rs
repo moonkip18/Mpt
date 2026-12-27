@@ -111,7 +111,9 @@ impl TimerController {
         self.load_subjects();
         self.refresh_stats();
         if let Some(snapshot) = TimerSessionStore::load(&self.deps.session_store) {
-            self.restore(snapshot);
+            if !self.restore(snapshot) {
+                self.probe_remote_activity();
+            }
         } else {
             self.probe_remote_activity();
         }
@@ -195,7 +197,9 @@ impl TimerController {
             TimerCmd::Stop => self.stop(),
             TimerCmd::SelectSubject(id) => self.select_subject(id),
             TimerCmd::CreateSubject(title) => self.create_subject(title),
-            TimerCmd::RefreshStats => self.refresh_stats(),
+            TimerCmd::RefreshStats => {
+                self.refresh_stats();
+            }
             TimerCmd::ApplySettings { day_reset_hour, language, timezone } => {
                 self.apply_settings(day_reset_hour, language, timezone)
             }
@@ -292,15 +296,15 @@ impl TimerController {
 
     // ----------------------------------------------------------------- stats
 
-    fn refresh_stats(&self) {
+    fn refresh_stats(&self) -> bool {
         // Offline mode keeps local numbers; nothing to poll for.
         if self.shared.lock().unwrap().offline.wants_offline() {
-            return;
+            return false;
         }
         let date = self.study_date();
         let dl = match self.deps.timer.fetch_daily_log_dl(None) {
             Ok(dl) => dl,
-            Err(_) => return, // Keep the previous numbers instead of flashing zeros.
+            Err(_) => return false, // Keep the previous numbers instead of flashing zeros.
         };
         let mut guard = self.shared.lock().unwrap();
         let known = guard.timer.subjects.clone();
@@ -310,6 +314,7 @@ impl TimerController {
             &known,
         );
         guard.timer.last_study_date = date;
+        true
     }
 
     /// Detects an open session started on another device so the UI can say so.
@@ -338,21 +343,38 @@ impl TimerController {
 
     fn check_day_rollover(&self) {
         let current = self.study_date();
-        let mut guard = self.shared.lock().unwrap();
-        if guard.timer.last_study_date.is_empty() || guard.timer.last_study_date == current {
-            return;
+        {
+            let guard = self.shared.lock().unwrap();
+            if guard.timer.last_study_date.is_empty() || guard.timer.last_study_date == current {
+                return;
+            }
         }
-        guard.timer.last_study_date = current.clone();
-        guard.timer.stats = DailyStats::empty(&current);
-        drop(guard);
-        self.refresh_stats();
+        // Fetch the new day's totals first; only fall back to an empty day when
+        // the request fails (instead of blanking the panel before the fetch).
+        if !self.refresh_stats() {
+            let mut guard = self.shared.lock().unwrap();
+            guard.timer.last_study_date = current.clone();
+            guard.timer.stats = DailyStats::empty(&current);
+        }
         self.load_subjects();
     }
 
     // -------------------------------------------------------------- session
 
-    fn restore(&self, snapshot: TimerSessionSnapshot) {
+    /// Returns false when the snapshot is stale and was discarded.
+    fn restore(&self, snapshot: TimerSessionSnapshot) -> bool {
         let now = self.now();
+        // A snapshot older than a day must not resurrect a session and inflate
+        // reported study time (the store filters by wall clock; this also
+        // guards the injectable clock and any hand-edited state file).
+        let stale = match snapshot.saved_at_dt() {
+            Some(saved_at) => now.signed_duration_since(saved_at) > chrono::Duration::hours(24),
+            None => true,
+        };
+        if stale {
+            self.clear_snapshot();
+            return false;
+        }
         let subject = {
             let guard = self.shared.lock().unwrap();
             Self::find_subject(&guard.timer.subjects, snapshot.subject_id, &snapshot.subject_title)
@@ -393,6 +415,7 @@ impl TimerController {
         t.segment_base_ms = snapshot.accumulated_ms;
         t.last_synced_ms = snapshot.accumulated_ms;
         t.accumulated_rest_ms = snapshot.session_rest_ms;
+        true
     }
 
     fn find_subject(
@@ -681,16 +704,16 @@ impl TimerController {
     }
 
     fn post_rest(&self, until: DateTime<Local>) {
-        let (start, rest_ms) = {
+        let start = {
             let guard = self.shared.lock().unwrap();
-            let t = &guard.timer;
-            let start = match t.rest_start_at {
+            match guard.timer.rest_start_at {
                 Some(s) => s,
                 None => return,
-            };
-            // _postRest reads restStartAt + the live sessionRestMs value.
-            (start, t.session_rest_ms)
+            }
         };
+        // Compute the span from the timestamps: `session_rest_ms` is refreshed
+        // by the 250 ms tick and can lag behind `until` (e.g. on Stop).
+        let rest_ms = (until - start).num_milliseconds();
         if rest_ms < 5000 {
             return;
         }
