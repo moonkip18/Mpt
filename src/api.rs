@@ -248,3 +248,114 @@ fn classify_send_error(err: reqwest::Error) -> ApiError {
         ApiError::Network(err.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// Answers one HTTP request and returns the raw request text.
+    fn serve_once(status: &str, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut data = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header_end = pos + 4;
+                    let headers = String::from_utf8_lossy(&data[..header_end]).to_lowercase();
+                    let content_length = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= header_end + content_length {
+                        break;
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            String::from_utf8_lossy(&data).to_string()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn client_at(base: &str) -> ApiClient {
+        ApiClient::with_base_url(Arc::new(Mutex::new(Store::in_memory())), base)
+    }
+
+    #[test]
+    fn get_bytes_rejects_4xx_and_returns_body_on_200() {
+        let (base, handle) = serve_once("404 Not Found", "missing");
+        let c = client_at(&base);
+        match c.get_bytes(&format!("{base}/missing.png")) {
+            Err(ApiError::Http(404, _)) => {}
+            other => panic!("expected HTTP 404, got {other:?}"),
+        }
+        handle.join().unwrap();
+
+        let (base, handle) = serve_once("200 OK", "hello");
+        let bytes = c.get_bytes(&format!("{base}/ok.png")).unwrap();
+        assert_eq!(bytes, b"hello");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn post_sends_json_without_authorization_when_no_token() {
+        let (base, handle) = serve_once("200 OK", "{\"s\":true}");
+        let c = client_at(&base);
+        let resp = c
+            .post("/study/stop", &json!({"subject_id": 1}), None, false)
+            .unwrap();
+        assert_eq!(resp.status, Some(200));
+        assert_eq!(resp.data["s"], json!(true));
+        let req = handle.join().unwrap();
+        assert!(req.starts_with("POST /study/stop HTTP/1.1"));
+        assert!(req.contains("\"subject_id\":1"));
+        assert!(!req.to_lowercase().contains("authorization:"));
+    }
+
+    #[test]
+    fn post_includes_jwt_header_when_token_is_stored() {
+        let store = Arc::new(Mutex::new(Store::in_memory()));
+        store.lock().unwrap().prefs_set_string(KEY_JWT_TOKEN, "tok");
+        let (base, handle) = serve_once("200 OK", "{\"s\":true}");
+        let c = ApiClient::with_base_url(store, &base);
+        c.post("/study/stop", &json!({}), None, false).unwrap();
+        let req = handle.join().unwrap();
+        assert!(req.to_lowercase().contains("authorization: jwt tok"));
+    }
+
+    #[test]
+    fn server_error_is_returned_as_http_error() {
+        let (base, handle) = serve_once("500 Internal Server Error", "boom");
+        let c = client_at(&base);
+        let err = c
+            .post("/x", &json!({}), None, false)
+            .err()
+            .expect("expected an error");
+        match err {
+            ApiError::Http(500, body) => assert_eq!(body, "boom"),
+            other => panic!("expected HTTP 500, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+}

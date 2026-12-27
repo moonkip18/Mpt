@@ -65,21 +65,19 @@ jobs:
             Mpt.exe
             Mpt-Setup-*.exe
           body: |
-            This is version 1.2 — the group presence update.
-
-            Added:
-            - Group presence panel on the study screen: the top 4 members of the selected group by today's study time, each with a procedural studicon avatar (expression and energy grow with hours studied; live members get a pulsing ring), name and today's time.
-            - Group switcher dropdown: auto-sizes to the group names, shows a live count badge, a dot per other group, and closes on an outside click or by clicking the group tab again.
-            - "No activity today" placeholder instead of empty placeholder circles when nobody in the group has studied yet.
-            - Hover/menu animations, faster long-name ellipsizing, and the mini player now uses the same ellipsis helper.
+            This is version 1.2.1 — polish and reliability fixes on top of the 1.2 group-presence update.
 
             Fixed:
-            - Sign-out no longer sleeps the UI thread while stopping a live session; the stop completes through a non-blocking state machine.
-            - Offline queue is persisted after every successful sync, so a crash mid-sync cannot lose or duplicate sessions; automatic retries stop after 10 failures per session.
-            - Splash-login rejection now clears the stored token so restore stops retrying a dead session forever.
-            - Avatar downloads treat 4xx responses as errors.
-            - Timer: rest duration is computed fresh from timestamps, day rollover refreshes stats before clearing, and snapshots older than 24 h are rejected.
-            - Updater: if launching the new exe fails, the old exe is restored and the failure is shown.
-            - Login fields are disabled while sign-in is in flight; creating a subject keeps the input row open until the subject list updates.
+            - Queued offline sessions now replay automatically once the connection returns, even when offline mode was only inferred from a dropped connection; the queue is also probed when the window regains focus.
+            - Signing out resets the timer boot/settle state so the next account waits for its own bootstrap.
+            - Group presence stops polling while signed out, keeps the last known group list when a refresh fails, shows "Loading…" while switching groups, and refreshes non-selected groups every 2 minutes instead of every 30 seconds.
+            - Offline sync stops the pass when the network is dead instead of timing out once per queued session, and skips sessions that reached the 10-attempt retry cap.
+            - The in-app updater only offers strictly newer versions, so a downgrade tag can never trigger an update.
+            - Removed the dead avatar cache/prefetch and CDN avatar helper path; studicons are drawn locally.
+            - Added unit tests for daily stats, offline queue persistence/retry, timer snapshot restore, API client request/error handling and updater version comparison.
 
-            Assets: Mpt-windows-x64.zip (portable), Mpt.exe (used by the in-app updater), and Mpt-Setup-1.2.0.exe (per-user installer).
+            1.2 features still included:
+            - Group presence panel with the top 4 members of the selected group by today's study time, procedural studicon avatars, live indicators, group switcher dropdown, and "No activity today" empty state.
+            - Non-blocking sign-out and hardened offline queue persistence, token expiry handling, timer edge cases and update rollback.
+
+            Assets: Mpt-windows-x64.zip (portable), Mpt.exe (used by the in-app updater), and Mpt-Setup-1.2.1.exe (per-user installer).

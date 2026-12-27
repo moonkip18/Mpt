@@ -346,6 +346,7 @@ impl MptApp {
         self.subject_create_pending = None;
         self.subject_draft.clear();
         self.synced_on_entry = false;
+        self.loaded_at = None;
         self.shutdown_timer();
         let _ = self.group_tx.send(GroupCmd::Select(None));
         let _ = self.auth_tx.send(AuthCmd::Logout);
@@ -359,6 +360,11 @@ impl MptApp {
             if authenticated {
                 self.send_timer(TimerCmd::RefreshStats);
                 let _ = self.group_tx.send(GroupCmd::Refresh);
+                // Replay a waiting queue as soon as the window is back in
+                // focus, without waiting for the 30 s probe.
+                if self.shared.lock().unwrap().offline.wants_offline() {
+                    let _ = self.offline_tx.send(OfflineCmd::Probe);
+                }
             }
         }
         self.focused = focused;

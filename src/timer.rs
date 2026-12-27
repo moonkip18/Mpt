@@ -735,3 +735,137 @@ impl TimerController {
         self.with_state(|s| s.last_study_date = current);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repositories::subject::{SubjectFetchResult, SubjectsApi};
+    use crate::repositories::timer::{TimerApi, TimerStartResult};
+    use crate::store::Store;
+
+    fn fixed_now() -> DateTime<Local> {
+        DateTime::parse_from_rfc3339("2026-01-15T12:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Local)
+    }
+
+    struct FakeTimerApi;
+
+    impl TimerApi for FakeTimerApi {
+        fn start_study(
+            &self,
+            _: &str,
+            _: i64,
+            _: DateTime<Local>,
+        ) -> TimerStartResult {
+            TimerStartResult::default()
+        }
+
+        fn stop_study(
+            &self,
+            _: &str,
+            _: i64,
+            _: DateTime<Local>,
+            _: i64,
+            _: DateTime<Local>,
+        ) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+
+        fn record_rest(&self, _: DateTime<Local>, _: DateTime<Local>, _: i64) -> bool {
+            true
+        }
+
+        fn fetch_daily_log_dl(
+            &self,
+            _: Option<DateTime<Local>>,
+        ) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+
+        fn has_recorded_session(
+            &self,
+            _: &str,
+            _: DateTime<Local>,
+            _: chrono::Duration,
+        ) -> bool {
+            false
+        }
+    }
+
+    struct FakeSubjectsApi;
+
+    impl SubjectsApi for FakeSubjectsApi {
+        fn fetch_subjects_data(&self, _: &str, _: &str, _: i64) -> SubjectFetchResult {
+            SubjectFetchResult {
+                subjects: vec![],
+                today_total_ms: 0,
+                today_rest_ms: 0,
+            }
+        }
+    }
+
+    fn controller() -> (TimerController, Arc<Mutex<Shared>>) {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let store = Arc::new(Mutex::new(Store::in_memory()));
+        let api: Arc<dyn TimerApi> = Arc::new(FakeTimerApi);
+        let deps = Arc::new(TimerDeps {
+            timer: api.clone(),
+            subjects: Arc::new(FakeSubjectsApi),
+            offline: Arc::new(OfflineSyncRepository::new(api, store.clone())),
+            session_store: store,
+        });
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ctrl = TimerController::new(
+            shared.clone(),
+            deps,
+            SettingsState::default(),
+            Some(fixed_now),
+            tx,
+        );
+        (ctrl, shared)
+    }
+
+    fn snapshot(
+        saved_at: DateTime<Local>,
+        segment_start: Option<DateTime<Local>>,
+    ) -> TimerSessionSnapshot {
+        TimerSessionSnapshot {
+            subject_id: 1,
+            subject_title: "Math".into(),
+            segment_start_at: segment_start.map(|d| d.timestamp_millis()),
+            accumulated_ms: 0,
+            is_resting: false,
+            rest_start_at: None,
+            session_rest_ms: 0,
+            saved_at: saved_at.timestamp_millis(),
+        }
+    }
+
+    #[test]
+    fn rejects_snapshot_older_than_24h() {
+        let (ctrl, shared) = controller();
+        let now = fixed_now();
+        let old = snapshot(
+            now - chrono::Duration::hours(25),
+            Some(now - chrono::Duration::hours(25)),
+        );
+        assert!(!ctrl.restore(old));
+        let guard = shared.lock().unwrap();
+        assert!(!guard.timer.has_session());
+        assert!(!guard.timer.is_running);
+        assert!(!guard.timer.is_resting);
+    }
+
+    #[test]
+    fn restores_fresh_running_snapshot() {
+        let (ctrl, shared) = controller();
+        let now = fixed_now();
+        let fresh = snapshot(now, Some(now - chrono::Duration::minutes(10)));
+        assert!(ctrl.restore(fresh));
+        let guard = shared.lock().unwrap();
+        assert!(guard.timer.is_running);
+        assert_eq!(guard.timer.session_elapsed_ms, 600_000);
+        assert_eq!(guard.timer.accumulated_ms, 0);
+    }
+}

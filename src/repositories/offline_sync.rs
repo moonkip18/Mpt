@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex};
 
 const STORAGE_KEY: &str = "desky_offline_study_sessions";
 
+/// A session that failed this many times is kept in the queue but skipped by
+/// sync passes, so a permanently rejected entry stops hammering the server.
+pub const MAX_RETRY_COUNT: i64 = 10;
+
 #[derive(Default)]
 pub struct SyncResult {
     pub total_synced: i64,
@@ -96,6 +100,11 @@ impl OfflineSyncRepository {
         let mut failed: i64 = 0;
 
         for session in pending {
+            if session.retry_count >= MAX_RETRY_COUNT {
+                // Permanently failing session: keep it queued but stop retrying.
+                failed += 1;
+                continue;
+            }
             let start_at = DateTime::from_timestamp_millis(session.start_at)
                 .map(|d| d.with_timezone(&Local))
                 .unwrap_or_else(Local::now);
@@ -145,7 +154,14 @@ impl OfflineSyncRepository {
                 }
                 Err(e) => {
                     failed += 1;
-                    self.mark_failed(&session.id, session.retry_count + 1, e.to_string());
+                    let network_dead = e.starts_with("connection timed out")
+                        || e.starts_with("connection error");
+                    self.mark_failed(&session.id, session.retry_count + 1, e);
+                    if network_dead {
+                        // Every further session would hit the same dead network
+                        // and burn another full timeout; leave the rest untouched.
+                        break;
+                    }
                 }
             }
         }
@@ -206,4 +222,177 @@ fn write_sessions(store: &mut Store, sessions: &[OfflineSessionModel]) {
         .collect();
     store.prefs_set_string_list(STORAGE_KEY, &encoded);
     store.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repositories::timer::{TimerApi, TimerStartResult};
+    use chrono::Duration;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeTimer {
+        outcomes: Mutex<VecDeque<Result<Option<Value>, String>>>,
+        stop_calls: AtomicUsize,
+        already_there: bool,
+    }
+
+    impl FakeTimer {
+        fn new(outcomes: Vec<Result<Option<Value>, String>>) -> Self {
+            Self {
+                outcomes: Mutex::new(outcomes.into()),
+                stop_calls: AtomicUsize::new(0),
+                already_there: false,
+            }
+        }
+    }
+
+    impl TimerApi for FakeTimer {
+        fn start_study(
+            &self,
+            _: &str,
+            _: i64,
+            _: DateTime<Local>,
+        ) -> TimerStartResult {
+            TimerStartResult::default()
+        }
+
+        fn stop_study(
+            &self,
+            _: &str,
+            _: i64,
+            _: DateTime<Local>,
+            _: i64,
+            _: DateTime<Local>,
+        ) -> Result<Option<Value>, String> {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            let mut guard = self.outcomes.lock().unwrap();
+            guard
+                .pop_front()
+                .unwrap_or_else(|| Ok(Some(serde_json::json!({ "s": true }))))
+        }
+
+        fn record_rest(&self, _: DateTime<Local>, _: DateTime<Local>, _: i64) -> bool {
+            true
+        }
+
+        fn fetch_daily_log_dl(
+            &self,
+            _: Option<DateTime<Local>>,
+        ) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+
+        fn has_recorded_session(
+            &self,
+            _: &str,
+            _: DateTime<Local>,
+            _: Duration,
+        ) -> bool {
+            self.already_there
+        }
+    }
+
+    fn queue_two(repo: &OfflineSyncRepository) {
+        let start = Local::now() - chrono::Duration::minutes(10);
+        let stop = Local::now();
+        repo.enqueue_session(1, "Math", start, stop, 600_000);
+        repo.enqueue_session(2, "Bio", start, stop, 600_000);
+    }
+
+    #[test]
+    fn successful_sync_removes_sessions_and_persists_each_step() {
+        let store = Arc::new(Mutex::new(Store::in_memory()));
+        let timer = Arc::new(FakeTimer::new(vec![]));
+        let api: Arc<dyn TimerApi> = timer.clone();
+        let repo = OfflineSyncRepository::new(api, store.clone());
+        queue_two(&repo);
+        assert_eq!(repo.get_pending_sessions().len(), 2);
+
+        let result = repo.sync_all_pending();
+        assert_eq!(result.total_synced, 2);
+        assert_eq!(result.total_failed, 0);
+        assert_eq!(result.remaining, 0);
+        assert_eq!(timer.stop_calls.load(Ordering::SeqCst), 2);
+        assert!(repo.get_pending_sessions().is_empty());
+        // Persisted state matches the in-memory result.
+        assert!(store.lock().unwrap().prefs_get_string_list(STORAGE_KEY).is_empty());
+    }
+
+    #[test]
+    fn failed_session_stays_queued_with_retry_count() {
+        let store = Arc::new(Mutex::new(Store::in_memory()));
+        let timer = Arc::new(FakeTimer::new(vec![
+            Ok(Some(serde_json::json!({ "s": true }))),
+            Err("decode error: bad".to_string()),
+        ]));
+        let api: Arc<dyn TimerApi> = timer.clone();
+        let repo = OfflineSyncRepository::new(api, store.clone());
+        queue_two(&repo);
+
+        let result = repo.sync_all_pending();
+        assert_eq!(result.total_synced, 1);
+        assert_eq!(result.total_failed, 1);
+        assert_eq!(result.remaining, 1);
+        let pending = repo.get_pending_sessions();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].subject_title, "Bio");
+        assert_eq!(pending[0].retry_count, 1);
+        assert_eq!(pending[0].last_error.as_deref(), Some("decode error: bad"));
+        assert_eq!(store.lock().unwrap().prefs_get_string_list(STORAGE_KEY).len(), 1);
+    }
+
+    #[test]
+    fn dead_network_stops_the_pass_early() {
+        let store = Arc::new(Mutex::new(Store::in_memory()));
+        let timer = Arc::new(FakeTimer::new(vec![Err("connection timed out".to_string())]));
+        let api: Arc<dyn TimerApi> = timer.clone();
+        let repo = OfflineSyncRepository::new(api, store.clone());
+        queue_two(&repo);
+
+        let result = repo.sync_all_pending();
+        assert_eq!(result.total_synced, 0);
+        assert_eq!(result.total_failed, 1);
+        assert_eq!(timer.stop_calls.load(Ordering::SeqCst), 1);
+        let pending = repo.get_pending_sessions();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].retry_count, 1);
+        assert_eq!(pending[1].retry_count, 0);
+    }
+
+    #[test]
+    fn retry_cap_skips_session_without_network_call() {
+        let store = Arc::new(Mutex::new(Store::in_memory()));
+        let timer = Arc::new(FakeTimer::new(vec![]));
+        let api: Arc<dyn TimerApi> = timer.clone();
+        let repo = OfflineSyncRepository::new(api, store);
+        let start = Local::now() - chrono::Duration::minutes(10);
+        repo.enqueue_session(1, "Math", start, Local::now(), 600_000);
+        let id = repo.get_pending_sessions()[0].id.clone();
+        repo.mark_failed(&id, MAX_RETRY_COUNT, "always rejected".to_string());
+
+        let result = repo.sync_all_pending();
+        assert_eq!(result.total_synced, 0);
+        assert_eq!(result.total_failed, 1);
+        assert_eq!(result.remaining, 1);
+        assert_eq!(timer.stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn already_recorded_session_is_removed_without_posting() {
+        let store = Arc::new(Mutex::new(Store::in_memory()));
+        let mut fake = FakeTimer::new(vec![]);
+        fake.already_there = true;
+        let timer = Arc::new(fake);
+        let api: Arc<dyn TimerApi> = timer.clone();
+        let repo = OfflineSyncRepository::new(api, store);
+        let start = Local::now() - chrono::Duration::minutes(10);
+        repo.enqueue_session(1, "Math", start, Local::now(), 600_000);
+
+        let result = repo.sync_all_pending();
+        assert_eq!(result.total_synced, 1);
+        assert_eq!(result.remaining, 0);
+        assert_eq!(timer.stop_calls.load(Ordering::SeqCst), 0);
+    }
 }

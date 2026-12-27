@@ -107,34 +107,28 @@ impl Store {
             self.secure_dirty = true;
         }
     }
+
+    /// In-memory store for unit tests; never touches `%APPDATA%`.
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir();
+        Self {
+            prefs: Map::new(),
+            secure: Map::new(),
+            prefs_path: dir.join(format!("mpt-test-{}-{n}-prefs.json", std::process::id())),
+            secure_path: dir.join(format!("mpt-test-{}-{n}-secure.json", std::process::id())),
+            prefs_dirty: false,
+            secure_dirty: false,
+        }
+    }
 }
 
 fn load_json(path: &std::path::Path) -> Option<Map<String, Value>> {
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str::<Value>(&raw).ok().and_then(|v| v.as_object().cloned())
-}
-
-/// Disk cache for group avatars fetched by the group worker, keyed by a
-/// stable hash of the CDN URL. Kept out of the UI thread so a frame never
-/// waits on the network.
-pub(crate) fn avatar_cache_path(url: &str) -> PathBuf {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    url.hash(&mut h);
-    app_data_dir().join("avatars").join(format!("{:016x}.img", h.finish()))
-}
-
-pub(crate) fn avatar_cache_get(url: &str) -> Option<Vec<u8>> {
-    fs::read(avatar_cache_path(url)).ok()
-}
-
-pub(crate) fn avatar_cache_put(url: &str, bytes: &[u8]) {
-    let path = avatar_cache_path(url);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(path, bytes);
 }
 
 pub(crate) fn app_data_dir() -> PathBuf {

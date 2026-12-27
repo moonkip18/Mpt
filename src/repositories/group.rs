@@ -30,48 +30,39 @@ impl GroupRepository {
         f(&client)
     }
 
-    /// Download an avatar into the disk cache if it is not there yet.
-    pub fn prefetch_avatar(&self, url: &str) {
-        if crate::store::avatar_cache_get(url).is_some() {
-            return;
-        }
-        if let Ok(bytes) = self.with_client(|c| c.get_bytes(url)) {
-            if !bytes.is_empty() {
-                crate::store::avatar_cache_put(url, &bytes);
-            }
-        }
-    }
-
     /// Group list from the splash-login payload (same source as
-    /// `AuthRepository.fetchUserGroups`).
-    pub fn refresh_user_groups(&self) -> Vec<GroupModel> {
-        let Some(splash) = crate::repositories::auth::AuthRepository::new_api(&self.api).splash_login(
+    /// `AuthRepository.fetchUserGroups`). `None` means the request failed;
+    /// `Some(empty)` means the account really has no groups.
+    pub fn refresh_user_groups(&self) -> Option<Vec<GroupModel>> {
+        let splash = crate::repositories::auth::AuthRepository::new_api(&self.api).splash_login(
             crate::constants::DEFAULT_LANGUAGE,
             crate::constants::DEFAULT_TIMEZONE,
             crate::constants::DEFAULT_VERSION,
-        ) else {
-            return vec![];
-        };
+        )?;
         let raw = splash
             .get("gs")
             .or_else(|| splash.get("groups"))
             .or_else(|| splash.get("userGroups"))
             .and_then(Value::as_array);
-        raw.map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_object)
-                .map(|g| GroupModel::from_json(&Value::Object(g.clone())))
-                .collect()
-        })
-        .unwrap_or_default()
+        Some(
+            raw.map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_object)
+                    .map(|g| GroupModel::from_json(&Value::Object(g.clone())))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        )
     }
 
     /// GET `/logs/group/members/v2?groupID=…`. Tries the full parameter set
     /// first, then the bare `groupID` fallback, like Desky's `fetchMembers`.
-    pub fn fetch_members(&self, group_id: i64) -> Vec<GroupMemberModel> {
+    /// `None` means every request failed; `Some(empty)` is a real empty answer.
+    pub fn fetch_members(&self, group_id: i64) -> Option<Vec<GroupMemberModel>> {
         let id = group_id.to_string();
         let country = DEFAULT_COUNTRY_ID.to_string();
         let version = DEFAULT_VERSION.to_string();
+        let mut saw_response = false;
         for query in [
             vec![
                 ("groupID", id.as_str()),
@@ -83,22 +74,24 @@ impl GroupRepository {
         ] {
             if let Ok(resp) = self.with_client(|c| c.get(GROUP_MEMBERS, Some(&query), None)) {
                 if let Some(list) = extract_list(&resp.data) {
+                    saw_response = true;
                     let members: Vec<GroupMemberModel> =
                         list.iter().map(GroupMemberModel::from_json).collect();
                     if !members.is_empty() {
-                        return members;
+                        return Some(members);
                     }
                 }
             }
         }
-        vec![]
+        if saw_response { Some(vec![]) } else { None }
     }
 
     /// Today's group ranks, used when `fetch_members` does not carry live
     /// presence (`dl`). Tries the main API then the metadata CDN, with no
     /// `date` so YPT uses the account's own study-day timezone (Mpt's
-    /// `/logs/day` lesson).
-    pub fn fetch_today_ranks(&self, group_id: i64) -> Vec<GroupMemberModel> {
+    /// `/logs/day` lesson). `None` means both failed; `Some(empty)` is a real
+    /// no-activity answer.
+    pub fn fetch_today_ranks(&self, group_id: i64) -> Option<Vec<GroupMemberModel>> {
         let id = group_id.to_string();
         let country = DEFAULT_COUNTRY_ID.to_string();
         let query = vec![
@@ -109,22 +102,24 @@ impl GroupRepository {
             ("isCam", "false"),
             ("page", "1"),
         ];
+        let mut saw_valid = false;
         for base in [None, Some(METADATA_CDN_URL)] {
             if let Ok(resp) = self.with_client(|c| c.get(GROUP_MEMBER_RANKS, Some(&query), base)) {
                 if resp.data.get("s").and_then(Value::as_bool) == Some(false) {
                     continue;
                 }
                 if let Some(list) = extract_list(&resp.data) {
+                    saw_valid = true;
                     let mut members: Vec<GroupMemberModel> =
                         list.iter().map(GroupMemberModel::from_json).collect();
                     members.sort_by(|a, b| b.study_ms.cmp(&a.study_ms));
                     if !members.is_empty() {
-                        return members;
+                        return Some(members);
                     }
                 }
             }
         }
-        vec![]
+        if saw_valid { Some(vec![]) } else { None }
     }
 }
 

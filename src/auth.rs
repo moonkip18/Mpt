@@ -350,6 +350,9 @@ impl AuthController {
         // previous subject or totals (mirrors `ref.invalidate(timerProvider)`).
         guard.timer = crate::state::TimerState::default();
         guard.timer.last_study_date = String::new();
+        // The next account must wait for its own timer bootstrap instead of
+        // inheriting this account's "booted" flag.
+        guard.timer_booted = false;
         guard.groups = crate::state::GroupsState::default();
         drop(guard);
         let _ = self.tx.send(AuthCmd::CheckStatus);

@@ -45,11 +45,10 @@ fn parse_version(s: &str) -> Vec<u64> {
         .collect()
 }
 
-/// True when the published release is not exactly this build. The version
-/// line is now a simple counter (0.1 … 0.9, then 1.0), so "different" is
-/// the right test — a rebuild can go down as well as up. Trailing zeros
-/// are noise (1.0.0 is 1.0), and a tag that parses to nothing must never
-/// light the control.
+/// True when the published release is strictly newer than this build.
+/// Versions are compared component-wise after dropping trailing zeros (so
+/// 1.0.0 equals 1.0); a downgrade or an unparseable/all-zero tag never
+/// lights the update control.
 fn is_newer(release: &str, current: &str) -> bool {
     let mut a = parse_version(release);
     // `all` on an empty slice is vacuously true, so an unparseable or
@@ -61,10 +60,17 @@ fn is_newer(release: &str, current: &str) -> bool {
     while a.last() == Some(&0) {
         a.pop();
     }
-    while b.last() == Some(&0) {
+    while a.last() == Some(&0) {
         b.pop();
     }
-    a != b
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x > y;
+        }
+    }
+    false
 }
 
 /// Paths used by download and swap, both derived from the running exe.
@@ -266,8 +272,12 @@ mod tests {
     fn version_comparison() {
         assert!(is_newer("v1.0.0", "0.9"));
         assert!(is_newer("0.5", "0.4"));
+        assert!(is_newer("1.2.1", "1.2.0"));
+        assert!(is_newer("1.3", "1.2.9"));
         assert!(!is_newer("v1.0.0", "1.0"));
         assert!(!is_newer("1.0", "v1.0.0"));
+        assert!(!is_newer("1.1.0", "1.2.0"));
+        assert!(!is_newer("1.2.0", "1.2.0"));
         assert!(!is_newer("", "1.0"));
     }
 }

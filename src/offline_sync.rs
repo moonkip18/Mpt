@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::localization::tr_msg;
-use crate::repositories::offline_sync::{OfflineSyncRepository, SyncResult};
+use crate::repositories::offline_sync::{OfflineSyncRepository, SyncResult, MAX_RETRY_COUNT};
 use crate::state::Shared;
 
 #[derive(Debug)]
@@ -27,13 +27,9 @@ pub enum OfflineCmd {
     Shutdown,
 }
 
-/// How often the offline thread retries the API while offline. On success
-/// the mode ends by itself and queued sessions go up.
+/// How often the offline thread retries the API while offline or while a queue
+/// is waiting. On success queued sessions go up automatically.
 const PROBE_INTERVAL: StdDuration = StdDuration::from_secs(30);
-
-/// Automatic replay stops after this many failed attempts per session; an
-/// explicit sync (toggling offline mode off, signing in) still tries once.
-const MAX_RETRY_COUNT: i64 = 10;
 
 pub fn spawn_offline_thread(
     shared: Arc<Mutex<Shared>>,
@@ -87,7 +83,10 @@ impl OfflineController {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            if self.shared.lock().unwrap().offline.offline_mode && Instant::now() >= next_probe {
+            // A pending queue alone (a stop queued when the connection dropped)
+            // must also be probed, not just an explicit offline-mode toggle.
+            let wants_offline = self.shared.lock().unwrap().offline.wants_offline();
+            if wants_offline && Instant::now() >= next_probe {
                 self.probe();
                 next_probe = Instant::now() + PROBE_INTERVAL;
             }
@@ -139,7 +138,7 @@ impl OfflineController {
 
     /// Automatic replay with a retry cap: once every queued session has
     /// failed `MAX_RETRY_COUNT` times, stop hammering the server on every
-    /// probe. An explicit `SyncNow` (toggle offline off, sign-in) still tries.
+    /// probe. `sync_all_pending` also skips capped entries on explicit syncs.
     fn sync_if_retries_left(&self) {
         let pending = self.shared.lock().unwrap().offline.pending_sessions.clone();
         if !pending.is_empty() && pending.iter().all(|s| s.retry_count >= MAX_RETRY_COUNT) {

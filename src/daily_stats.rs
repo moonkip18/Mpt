@@ -231,3 +231,83 @@ pub fn fallback_colour(title: &str) -> i64 {
     ];
     PALETTE[(hash % PALETTE.len() as i64) as usize]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn merges_ss_and_ls_without_double_counting() {
+        let dl = json!({
+            "sm": 9_000_000,
+            "rm": 600,
+            "ss": [
+                {"tt": "Math", "id": 1, "sm": 7_200_000},
+                {"tt": "Bio", "id": 2, "sm": 1_800_000}
+            ],
+            "ls": [
+                {"sb": "Math", "id": 1, "sm": 7_200_000},
+                {"sb": "Bio", "id": 2, "sm": 1_800_000},
+                {"sb": "Chem", "id": 3, "sm": 600_000}
+            ]
+        });
+        let stats = DailyStats::from_daily_log(Some(&dl), "2026-01-15", &[]);
+        assert_eq!(stats.rest_ms, 600_000);
+        assert_eq!(stats.subjects.len(), 3);
+        assert_eq!(stats.ms_for(Some(1), "Math"), 7_200_000);
+        assert_eq!(stats.ms_for(Some(2), "Bio"), 1_800_000);
+        assert_eq!(stats.ms_for(Some(3), "Chem"), 600_000);
+        // Total is the bigger of the server total and the summed rows.
+        assert_eq!(stats.total_ms, 9_600_000);
+        // Sorted descending by time.
+        assert_eq!(stats.subjects[0].title, "Math");
+        assert_eq!(stats.subjects[1].title, "Bio");
+        assert_eq!(stats.subjects[2].title, "Chem");
+    }
+
+    #[test]
+    fn empty_daily_log_is_an_empty_day() {
+        let stats = DailyStats::from_daily_log(None, "2026-01-15", &[]);
+        assert!(stats.is_empty());
+        assert_eq!(stats.date, "2026-01-15");
+    }
+
+    #[test]
+    fn live_delta_updates_matching_row_and_adds_new_one() {
+        let dl = json!({"ss": [{"tt": "Math", "id": 1, "sm": 1_000_000}]});
+        let stats = DailyStats::from_daily_log(Some(&dl), "2026-01-15", &[]);
+        let bumped = stats.with_live_delta(Some(1), Some("Math"), 500_000);
+        assert_eq!(bumped.total_ms, 1_500_000);
+        assert_eq!(bumped.ms_for(Some(1), "Math"), 1_500_000);
+        let added = bumped.with_live_delta(Some(2), Some("Bio"), 300_000);
+        assert_eq!(added.total_ms, 1_800_000);
+        assert_eq!(added.subjects.len(), 2);
+        assert_eq!(added.subjects[0].title, "Math");
+        assert_eq!(added.subjects[1].title, "Bio");
+    }
+
+    #[test]
+    fn known_subject_colour_is_resolved_by_id_or_name() {
+        let known = vec![
+            SubjectModel {
+                id: 1,
+                title: "Math".into(),
+                color_int: 0xFF00FF00,
+                ..Default::default()
+            },
+            SubjectModel {
+                id: 2,
+                title: "Bio".into(),
+                color_int: 0xFF0000FF,
+                ..Default::default()
+            },
+        ];
+        let dl = json!({"ss": [{"tt": "Math", "id": 1, "sm": 10}, {"sb": "Bio", "sm": 20}]});
+        let stats = DailyStats::from_daily_log(Some(&dl), "2026-01-15", &known);
+        let math = stats.subjects.iter().find(|s| s.title == "Math").unwrap();
+        assert_eq!(math.color_int, 0xFF00FF00);
+        let bio = stats.subjects.iter().find(|s| s.title == "Bio").unwrap();
+        assert_eq!(bio.color_int, 0xFF0000FF);
+    }
+}

@@ -24,7 +24,10 @@ pub enum GroupCmd {
 
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 const GROUP_LIST_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// How many studying members the red strip shows, like the mock-up's 4 slots.
+/// Non-selected groups only contribute a live dot/count, so refresh them
+/// far less often than the group the strip is actually showing.
+const OTHER_GROUPS_INTERVAL: Duration = Duration::from_secs(120);
+/// How many studying members the strip shows, like the mock-up's 4 slots.
 pub const STRIP_SLOTS: usize = 4;
 
 pub fn spawn_group_thread(
@@ -45,6 +48,7 @@ struct GroupController {
     selected: Option<i64>,
     last_poll: Option<Instant>,
     last_group_list: Option<Instant>,
+    last_other_counts: Option<Instant>,
     last_online: bool,
 }
 
@@ -56,6 +60,7 @@ impl GroupController {
             selected: None,
             last_poll: None,
             last_group_list: None,
+            last_other_counts: None,
             last_online: true,
         }
     }
@@ -66,13 +71,35 @@ impl GroupController {
                 Ok(GroupCmd::Shutdown) => break,
                 Ok(GroupCmd::Select(id)) => {
                     self.selected = id;
-                    self.refresh_selected();
+                    if id.is_some() {
+                        // Clear the previous group's members right away so the
+                        // strip never shows the wrong people under a new name
+                        // while the fetch is in flight.
+                        let mut guard = self.shared.lock().unwrap();
+                        guard.groups.studying.clear();
+                        guard.groups.is_loading = true;
+                        drop(guard);
+                    }
+                    if id.is_some() && self.authenticated() && !self.offline() {
+                        self.refresh_selected();
+                    }
                 }
                 Ok(GroupCmd::Refresh) => {
-                    self.refresh_all();
+                    if self.authenticated() && !self.offline() {
+                        self.refresh_all();
+                    }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+
+            if !self.authenticated() {
+                // Signed out: no network work at all. `auth::logout` resets the
+                // shared group state; the next sign-in sends Refresh.
+                self.last_poll = None;
+                self.last_group_list = None;
+                self.last_online = true;
+                continue;
             }
 
             let now = Instant::now();
@@ -94,16 +121,23 @@ impl GroupController {
         }
     }
 
+    fn authenticated(&self) -> bool {
+        self.shared.lock().unwrap().auth.is_authenticated()
+    }
+
     fn offline(&self) -> bool {
         self.shared.lock().unwrap().offline.wants_offline()
     }
 
     fn load_groups(&mut self) {
-        self.last_group_list = Some(Instant::now());
-        if self.offline() {
+        if self.offline() || !self.authenticated() {
             return;
         }
-        let groups = self.repo.refresh_user_groups();
+        self.last_group_list = Some(Instant::now());
+        let Some(groups) = self.repo.refresh_user_groups() else {
+            // Failed request: keep the last known list instead of blanking the panel.
+            return;
+        };
         let mut guard = self.shared.lock().unwrap();
         guard.groups.groups = groups;
         // If the selected group disappeared (left on the phone), fall back to the first.
@@ -124,16 +158,19 @@ impl GroupController {
     }
 
     /// One pass: selected group's studying list, plus counts for the other
-    /// groups so the switcher can show who is live at a glance.
+    /// groups (cached between `OTHER_GROUPS_INTERVAL` passes) so the switcher
+    /// can show who is live at a glance without hammering every group.
     fn poll(&mut self) {
-        if self.offline() {
+        if self.offline() || !self.authenticated() {
             return;
         }
         let mut groups: Vec<GroupModel> = self.shared.lock().unwrap().groups.groups.clone();
         if groups.is_empty() {
-            groups = self.repo.refresh_user_groups();
-            self.last_group_list = Some(Instant::now());
-            self.shared.lock().unwrap().groups.groups = groups.clone();
+            if let Some(fetched) = self.repo.refresh_user_groups() {
+                self.last_group_list = Some(Instant::now());
+                self.shared.lock().unwrap().groups.groups = fetched.clone();
+                groups = fetched;
+            }
         }
         if groups.is_empty() {
             return;
@@ -143,23 +180,36 @@ impl GroupController {
         }
 
         let selected = self.selected;
-        let mut studying: Vec<GroupMemberModel> = Vec::new();
-        let mut counts: HashMap<i64, usize> = HashMap::new();
+        let fetch_others = self
+            .last_other_counts
+            .is_none_or(|t| t.elapsed() >= OTHER_GROUPS_INTERVAL);
+        let mut studying: Option<Vec<GroupMemberModel>> = None;
+        let mut counts: HashMap<i64, usize> =
+            self.shared.lock().unwrap().groups.active_counts.clone();
 
         for group in &groups {
-            // Fetch today's ranks first — these have the total study time for
-            // today. The live members endpoint often lacks the `dl.sm` field.
-            let mut members = self.repo.fetch_today_ranks(group.id);
-            if members.is_empty() {
-                // Fallback to the live members endpoint if ranks failed.
-                members = self.repo.fetch_members(group.id);
+            let is_selected = Some(group.id) == selected;
+            if !is_selected && !fetch_others {
+                continue;
             }
+            // Today's ranks first — they carry the day's total study time.
+            // The live members endpoint is the fallback when ranks are empty.
+            let members = match self.repo.fetch_today_ranks(group.id) {
+                Some(ranks) if !ranks.is_empty() => Some(ranks),
+                other => match self.repo.fetch_members(group.id) {
+                    Some(members) => Some(members),
+                    None => other,
+                },
+            };
+            // None means the network failed: leave this group's previous state
+            // alone instead of flashing "no activity".
+            let Some(members) = members else { continue; };
 
             // Count how many are actively studying right now (green dot).
             let live_count = members.iter().filter(|m| m.is_active()).count();
             counts.insert(group.id, live_count);
 
-            if Some(group.id) == selected {
+            if is_selected {
                 // Show the top 4 by today's study time, not just those live.
                 let mut top: Vec<GroupMemberModel> = members
                     .into_iter()
@@ -170,12 +220,17 @@ impl GroupController {
                         .cmp(&a.study_ms)
                         .then_with(|| a.name.cmp(&b.name))
                 });
-                studying = top;
+                studying = Some(top);
             }
         }
 
+        if fetch_others {
+            self.last_other_counts = Some(Instant::now());
+        }
         let mut guard = self.shared.lock().unwrap();
-        guard.groups.studying = studying;
+        if let Some(studying) = studying {
+            guard.groups.studying = studying;
+        }
         guard.groups.active_counts = counts;
         guard.groups.is_loading = false;
         guard.groups.last_updated = Some(chrono::Local::now());

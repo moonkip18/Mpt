@@ -22,7 +22,17 @@ Five things, on purpose:
 
 Plus a **mini player**: the same window, shrunk to 360×148 and pinned on top, with subject, clock and the two actions that matter.
 
-## What's new in 1.2
+## What's new in 1.2.1
+
+- Queued offline sessions now replay automatically once the connection returns, even when offline mode was only inferred from a dropped connection (and the queue is probed again when the window regains focus).
+- Signing out resets the boot/settle state, so the next account waits for its own timer bootstrap.
+- Group presence now stops all polling while signed out, keeps the last known group list when a refresh fails, shows a `Loading…` state while switching groups, and refreshes non-selected groups less often (selected group every 30 s, others every 2 min).
+- Offline sync stops the pass on a dead network instead of timing out once per queued session, and skips sessions that hit the 10-attempt retry cap.
+- The in-app updater only offers strictly newer versions, so a lower release tag can never trigger a downgrade.
+- Removed the unused avatar cache/prefetch and CDN avatar helper path; studicons are drawn locally.
+- Added unit tests for daily stats, offline queue persistence/retry, timer snapshot restore, API client request/error handling and updater version comparison.
+
+## Earlier in 1.2
 
 - Group presence reached the study screen with the studicon avatar strip, live indicators, group switcher dropdown and an empty-state placeholder.
 - Sign-out no longer blocks the UI thread while stopping a live session.

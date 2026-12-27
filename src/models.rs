@@ -167,39 +167,6 @@ impl GroupMemberModel {
         self.is_studying && !self.is_paused
     }
 
-    /// Same URL scheme as `CdnResolver.userAvatarUrl`.
-    pub fn avatar_url(&self) -> String {
-        if self.has_custom_avatar {
-            return format!("{}/user/profile/{}.jpg", crate::constants::MEDIA_CDN_URL, self.user_id);
-        }
-        let pose = if !self.is_studying {
-            "normal1"
-        } else if self.is_paused {
-            "smoke1"
-        } else if self.study_ms >= 36_000_000 {
-            "explosion1"
-        } else if self.study_ms >= 28_800_000 {
-            "fire1"
-        } else if self.study_ms >= 25_200_000 {
-            "ignite2"
-        } else if self.study_ms >= 21_600_000 {
-            "ignite1"
-        } else if self.study_ms >= 18_000_000 {
-            "smoke2"
-        } else if self.study_ms >= 14_400_000 {
-            "smoke1"
-        } else if self.study_ms >= 10_800_000 {
-            "sweat3"
-        } else if self.study_ms >= 7_200_000 {
-            "sweat2"
-        } else if self.study_ms >= 3_600_000 {
-            "sweat1"
-        } else {
-            "normal1"
-        };
-        let id = if self.studicon_id <= 0 { -1 } else { self.studicon_id };
-        format!("{}/sc.v2/{id}/{pose}.png", crate::constants::MEDIA_CDN_URL)
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

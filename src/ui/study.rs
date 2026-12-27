@@ -1225,10 +1225,15 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
         // No one studied today - keep the reserved height and say so instead
         // of drawing empty placeholder circles.
         let empty_y = tab.bottom() + 8.0 + GROUP_ROW_HEIGHT * 0.5;
+        let empty_label = if snap.groups.is_loading {
+            "Loading…"
+        } else {
+            "No activity today"
+        };
         ui.painter().text(
             Pos2::new(rect.center().x, empty_y),
             Align2::CENTER_CENTER,
-            "No activity today",
+            empty_label,
             font(11.0, fonts::UI),
             INK_FAINT,
         );
