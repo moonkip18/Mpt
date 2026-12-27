@@ -26,6 +26,8 @@ pub const STUDY_BREAK: &str = "/study/study-plan/rest";
 pub const TIME_SYNC: &str = "/time/";
 
 pub const GROUP_MEMBERS: &str = "/logs/group/members/v2";
+pub const GROUP_MEMBER_RANKS: &str = "/logs/group/member/ranks";
+pub const GROUP_JOIN_V2: &str = "/group/join/v2";
 pub const GROUP_SHAKE: &str = "/group/push/shake";
 pub const GROUP_CHAT_MESSAGES: &str = "/chat/group/messages";
 pub const GROUP_INFO_EDIT: &str = "/group/info/edit";

@@ -5,10 +5,14 @@
 //! panel), so window resizing behaves the same: the column flexes, the panel
 //! keeps its width, and the clock stays optically centred.
 
-use eframe::egui::{self, Align2, Color32, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, Id, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
+};
 
+use crate::groups::STRIP_SLOTS;
+use crate::models::GroupMemberModel;
 use crate::offline_sync::OfflineCmd;
-use crate::state::{OfflineSyncState, TimerState};
+use crate::state::{GroupsState, OfflineSyncState, TimerState};
 use crate::theme::colors::*;
 use crate::theme::fonts;
 use crate::timer::TimerCmd;
@@ -21,6 +25,8 @@ const PANEL_WIDTH: f32 = 316.0;
 const CHIP_HEIGHT: f32 = 30.0;
 const BUTTON_HEIGHT: f32 = 42.0;
 const STAT_ROW_HEIGHT: f32 = 40.0;
+const GROUP_TAB_HEIGHT: f32 = 30.0;
+const GROUP_ROW_HEIGHT: f32 = 64.0;
 
 #[allow(deprecated)]
 fn sid(name: impl std::hash::Hash + std::fmt::Debug) -> Id {
@@ -32,6 +38,7 @@ fn sid(name: impl std::hash::Hash + std::fmt::Debug) -> Id {
 struct Snap {
     timer: TimerState,
     offline: OfflineSyncState,
+    groups: GroupsState,
     user_name: String,
 }
 
@@ -40,6 +47,7 @@ fn snapshot(app: &MptApp) -> Snap {
     Snap {
         timer: guard.timer.clone(),
         offline: guard.offline.clone(),
+        groups: guard.groups.clone(),
         user_name: guard
             .auth
             .user
@@ -114,6 +122,7 @@ fn full_body(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, snap: &Snap) {
     subject_panel(app, ctx, ui, panel, snap);
 
     all_subjects_menu(app, ctx, ui, snap);
+    group_menu(app, ctx, ui, snap);
 }
 
 fn study_column(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect, snap: &Snap) {
@@ -761,12 +770,20 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
         INK_FAINT,
     );
 
-    // Reserve the footer and the offline strip before the list gets its height.
+    // Reserve the footer, group presence block and offline strip before the
+    // subject list gets its height. The group block sits just above the footer
+    // (the lower part of the right tab), where there is room without pushing
+    // today's list out of view.
     let footer_h = 52.0;
     let offline_h = if snap.offline.wants_offline() { 27.0 } else { 0.0 };
+    let group_h = if snap.groups.groups.is_empty() {
+        0.0
+    } else {
+        GROUP_TAB_HEIGHT + 10.0 + GROUP_ROW_HEIGHT + 8.0
+    };
     let list = Rect::from_min_max(
         Pos2::new(inner.min.x, inner.min.y + 18.0),
-        Pos2::new(inner.max.x, inner.max.y - footer_h - offline_h),
+        Pos2::new(inner.max.x, inner.max.y - footer_h - offline_h - group_h),
     );
 
     if stats.subjects.is_empty() {
@@ -869,6 +886,16 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
     }
 
     let mut y = list.max.y;
+
+    // Group presence: a group switcher above up to four studying members of
+    // the selected group. Only shown for accounts that belong to a group.
+    if group_h > 0.0 {
+        group_block(app, ui, Rect::from_min_max(
+            Pos2::new(inner.min.x, y),
+            Pos2::new(inner.max.x, y + group_h),
+        ), snap);
+        y += group_h;
+    }
 
     // Offline strip: one small line. Hidden entirely when online and empty;
     // shows queue depth when it exists; clicking it enters or leaves
@@ -1056,6 +1083,370 @@ fn update_button(app: &mut MptApp, ui: &mut Ui, rect: Rect) {
         }
         _ => {}
     }
+}
+
+// --------------------------------------------------------------- group presence
+
+/// The lower part of the right tab: a switcher to pick which of my groups to
+/// look at, then up to four studying members with their avatars and today's time.
+fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
+    let groups = &snap.groups.groups;
+    if groups.is_empty() {
+        return;
+    }
+    let selected = snap
+        .groups
+        .selected_group(app.selected_group_id)
+        .or_else(|| groups.first());
+
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            Pos2::new(rect.min.x, rect.min.y),
+            Pos2::new(rect.max.x, rect.min.y + 1.0),
+        ),
+        0.0,
+        LINE,
+    );
+
+    // Tab strip: the selected group plus small dots for the others; clicking
+    // anywhere on the tab opens the full group switcher.
+    let tab = Rect::from_min_size(
+        Pos2::new(rect.min.x, rect.min.y + 8.0),
+        Vec2::new(rect.width(), GROUP_TAB_HEIGHT),
+    );
+    let resp = ui.interact(tab, sid("mpt.group.tab"), Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(sid("mpt.group.tab.hover"), resp.hovered(), 0.12);
+    if hover > 0.002 {
+        ui.painter()
+            .rect_filled(tab, 2.0, mix(Color32::TRANSPARENT, SURFACE, hover));
+    }
+    ui.painter().text(
+        Pos2::new(tab.min.x + 2.0, tab.center().y),
+        Align2::LEFT_CENTER,
+        "GROUP",
+        font(11.0, fonts::UI),
+        INK_FAINT,
+    );
+
+    // Selected group name, ellipsized into the room left of the chevron.
+    let chevron_w = 18.0;
+    let name_x = tab.min.x + 48.0;
+    let name_w = (tab.max.x - chevron_w - name_x).max(20.0);
+    let label = selected.map(|g| g.name.as_str()).unwrap_or("No group");
+    let name_galley = ellipsize(ui, label, font(12.0, fonts::UI_STRONG), INK, name_w);
+    ui.painter()
+        .galley(Pos2::new(name_x, tab.center().y - name_galley.size().y / 2.0), name_galley, INK);
+
+    // Active count for the selected group, plus one faint dot per other group.
+    let mut dot_x = tab.max.x - chevron_w - 10.0;
+    let count = selected
+        .and_then(|g| snap.groups.active_counts.get(&g.id).copied())
+        .unwrap_or(0);
+    if count > 0 {
+        let badge = format!("{count} live");
+        let g = ui
+            .painter()
+            .layout_no_wrap(badge, font(10.0, fonts::MONO), OK);
+        dot_x -= g.size().x + 8.0;
+        ui.painter().galley(
+            Pos2::new(dot_x, tab.center().y - g.size().y / 2.0),
+            g,
+            OK,
+        );
+    }
+    for g in groups {
+        if Some(g.id) == selected.map(|s| s.id) {
+            continue;
+        }
+        dot_x -= 9.0;
+        let live = snap.groups.active_counts.get(&g.id).copied().unwrap_or(0) > 0;
+        ui.painter()
+            .circle_filled(Pos2::new(dot_x, tab.center().y), 2.0, if live { OK } else { INK_FAINT });
+    }
+    ui.painter().text(
+        Pos2::new(tab.max.x - 2.0, tab.center().y),
+        Align2::RIGHT_CENTER,
+        "›",
+        font(16.0, fonts::UI),
+        if resp.hovered() { INK } else { INK_DIM },
+    );
+    resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        app.group_menu_rect = Some(tab);
+    }
+
+    // Four slots for the people studying now in this group; keep their
+    // positions fixed so avatars do not jump when someone starts or stops.
+    let row_top = tab.bottom() + 10.0;
+    let row = Rect::from_min_size(
+        Pos2::new(rect.min.x, row_top),
+        Vec2::new(rect.width(), GROUP_ROW_HEIGHT),
+    );
+    let studying: Vec<&GroupMemberModel> = snap.groups.studying.iter().take(STRIP_SLOTS).collect();
+    let slot_w = row.width() / STRIP_SLOTS as f32;
+    let avatar_size = (slot_w - 12.0).min(38.0).max(24.0);
+
+    for i in 0..STRIP_SLOTS {
+        let cell = Rect::from_min_size(
+            Pos2::new(row.min.x + i as f32 * slot_w, row.min.y),
+            Vec2::new(slot_w, row.height()),
+        );
+        let Some(member) = studying.get(i) else {
+            // Empty slot: a quiet dashed-out circle, matching the paint order
+            // of the filled ones without pretending anyone is there.
+            ui.painter().circle_stroke(
+                Pos2::new(cell.center().x, row.min.y + avatar_size * 0.5 + 2.0),
+                avatar_size * 0.5,
+                Stroke::new(1.0, LINE),
+            );
+            continue;
+        };
+
+        let cx = cell.center().x;
+        let avatar_y = row.min.y + avatar_size * 0.5 + 2.0;
+        let url = member.avatar_url();
+        if let Some(texture) = load_avatar(app, ui.ctx(), &url) {
+            let avatar_rect = Rect::from_center_size(
+                Pos2::new(cx, avatar_y),
+                Vec2::splat(avatar_size),
+            );
+            ui.painter().image(
+                texture.id(),
+                avatar_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            // While the avatar loads (or offline), draw the same dot Desky
+            // uses for a member without an image.
+            ui.painter().circle_filled(
+                Pos2::new(cx, avatar_y),
+                avatar_size * 0.5,
+                SURFACE_RAISED,
+            );
+            ui.painter().circle_stroke(
+                Pos2::new(cx, avatar_y),
+                avatar_size * 0.5,
+                Stroke::new(1.0, LINE_STRONG),
+            );
+        }
+        // Green live dot at the avatar's lower-right, like Desky's member card.
+        ui.painter().circle_filled(
+            Pos2::new(cx + avatar_size * 0.38, avatar_y + avatar_size * 0.38),
+            3.0,
+            OK,
+        );
+
+        let name = ellipsize(
+            ui,
+            &member.name,
+            font(10.5, fonts::UI),
+            INK,
+            slot_w - 6.0,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                cx - name.size().x / 2.0,
+                row.min.y + avatar_size + 5.0,
+            ),
+            name,
+            INK,
+        );
+        let time = format_hm(member.study_ms);
+        let t_galley = ui
+            .painter()
+            .layout_no_wrap(time, font(10.0, fonts::MONO), INK_FAINT);
+        ui.painter().galley(
+            Pos2::new(cx - t_galley.size().x / 2.0, row.min.y + avatar_size + 20.0),
+            t_galley,
+            INK_FAINT,
+        );
+    }
+}
+
+/// Pick the group whose studying members the strip shows.
+fn group_menu(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, snap: &Snap) {
+    let Some(anchor) = app.group_menu_rect else {
+        return;
+    };
+    let groups = &snap.groups.groups;
+    if groups.is_empty() {
+        app.group_menu_rect = None;
+        return;
+    }
+    let rows = groups.len() as f32;
+    let height = (rows * 34.0 + 12.0).min(300.0);
+    let below = anchor.bottom() + 4.0;
+    let y = if below + height > ui.max_rect().max.y - 8.0 {
+        (anchor.top() - height - 4.0).max(ui.max_rect().min.y + 4.0)
+    } else {
+        below
+    };
+    let x = anchor.min.x.min(ui.max_rect().max.x - 244.0).max(ui.max_rect().min.x + 4.0);
+
+    let area = egui::Area::new(sid("mpt.group.menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(x, y))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(SURFACE_RAISED)
+                .stroke(Stroke::new(1.0, LINE_STRONG))
+                .corner_radius(2.0f32)
+                .inner_margin(egui::Margin::same(5))
+                .show(ui, |ui| {
+                    ui.set_width(232.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(290.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for group in groups {
+                                let (row, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 34.0),
+                                    Sense::click(),
+                                );
+                                let selected = snap.groups.selected_group(app.selected_group_id)
+                                    .is_some_and(|s| s.id == group.id);
+                                if resp.hovered() || selected {
+                                    ui.painter()
+                                        .rect_filled(row, 2.0, if selected { SURFACE_RAISED } else { SURFACE });
+                                }
+                                let live = snap.groups.active_counts.get(&group.id).copied().unwrap_or(0);
+                                ui.painter().circle_filled(
+                                    Pos2::new(row.min.x + 9.0, row.center().y),
+                                    2.5,
+                                    if live > 0 { OK } else { INK_FAINT },
+                                );
+                                let name = ellipsize(
+                                    ui,
+                                    &group.name,
+                                    font(12.5, fonts::UI),
+                                    if selected { INK } else { INK_DIM },
+                                    row.width() - 76.0,
+                                );
+                                ui.painter().galley(
+                                    Pos2::new(row.min.x + 20.0, row.center().y - name.size().y / 2.0),
+                                    name,
+                                    if selected { INK } else { INK_DIM },
+                                );
+                                if live > 0 {
+                                    ui.painter().text(
+                                        Pos2::new(row.max.x - 8.0, row.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        format!("{live} studying"),
+                                        font(10.0, fonts::MONO),
+                                        OK,
+                                    );
+                                }
+                                resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    app.selected_group_id = Some(group.id);
+                                    let _ = app.group_tx.send(crate::groups::GroupCmd::Select(Some(group.id)));
+                                    app.group_menu_rect = None;
+                                }
+                            }
+                        });
+                });
+        });
+
+    let menu = area.response.rect;
+    let clicked_outside = ui.input(|i| {
+        i.pointer
+            .any_click()
+            .then(|| i.pointer.interact_pos())
+            .flatten()
+            .map(|p| !menu.contains(p) && !anchor.contains(p))
+            .unwrap_or(false)
+    });
+    if clicked_outside {
+        app.group_menu_rect = None;
+    }
+}
+
+/// Avatar images come from the YPT CDN. Cache them for the lifetime of the app
+/// (one texture per URL, ~4 per group) so polling never re-decodes them.
+fn load_avatar(app: &mut MptApp, ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
+    if let Some(tex) = app.avatars.get(url) {
+        return Some(tex.clone());
+    }
+    // Only load when the CDN bytes are already available; the worker thread
+    // fetches them off the UI thread, so a frame never blocks on the network.
+    let bytes = crate::store::avatar_cache_get(url)?;
+    let image = load_rgba_image(&bytes)?;
+    let tex = ctx.load_texture(
+        format!("avatar:{url}"),
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    app.avatars.insert(url.to_string(), tex.clone());
+    Some(tex)
+}
+
+fn load_rgba_image(bytes: &[u8]) -> Option<egui::ColorImage> {
+    // Studicons are PNG; custom profile photos are JPEG. For JPEG, ask egui
+    // to decode the bytes with its own image loader (PNG is handled below).
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return decode_jpeg_via_egui(bytes);
+    }
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => buf[..info.buffer_size()]
+            .chunks(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        png::ColorType::Grayscale => buf[..info.buffer_size()]
+            .iter()
+            .flat_map(|g| [*g, *g, *g, 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => buf[..info.buffer_size()]
+            .chunks(2)
+            .flat_map(|c| [c[0], c[0], c[0], c[1]])
+            .collect(),
+        png::ColorType::Indexed => {
+            let mut out = vec![0u8; w * h * 4];
+            reader.next_frame(&mut out).ok()?;
+            return Some(egui::ColorImage::from_rgba_unmultiplied([w, h], &out));
+        }
+    };
+    Some(egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba))
+}
+
+/// Custom profile photos on YPT's CDN are JPEG; decode them with `image`
+/// (already in the dependency tree through eframe) into an owned ColorImage.
+fn decode_jpeg_via_egui(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    Some(egui::ColorImage::from_rgba_unmultiplied([w, h], img.as_raw()))
+}
+
+fn ellipsize(
+    ui: &Ui,
+    text: &str,
+    font_id: egui::FontId,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::text::Galley> {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font_id.clone(), color);
+    if galley.size().x <= max_w {
+        return galley;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut n = chars.len();
+    while n > 1 {
+        n -= 1;
+        let shorter: String = chars[..n].iter().collect::<String>() + "…";
+        let g = ui.painter().layout_no_wrap(shorter, font_id.clone(), color);
+        if g.size().x <= max_w {
+            return g;
+        }
+    }
+    ui.painter().layout_no_wrap("…".to_string(), font_id, color)
 }
 
 // ----------------------------------------------------------------- mini player

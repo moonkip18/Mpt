@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model_utils::{
-    bool_opt, first_int, first_str, get_int, get_str, if_empty, int_value,
+    bool_opt, first_bool, first_int, first_str, get_int, get_str, if_empty, int_value,
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -82,6 +82,123 @@ impl GroupModel {
             "jc": self.members_count, "mp": self.max_capacity, "ip": self.is_private,
             "on": self.leader_name, "ou": self.leader_user_id, "sn": self.notice, "cam": self.is_cam_study,
         })
+    }
+}
+
+/// Port of `lib/data/models/group_member_model.dart`.
+/// YPT's group endpoints shorten most keys (`ud`, `n`, `dl`, `sm`, `pv`, …),
+/// and the same model is shared by `/logs/group/members/v2` and the ranks feed.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GroupMemberModel {
+    pub user_id: i64,
+    pub name: String,
+    pub studicon_id: i64,
+    pub is_studying: bool,
+    pub is_paused: bool,
+    pub study_ms: i64,
+    pub has_custom_avatar: bool,
+    pub current_subject: Option<String>,
+}
+
+impl GroupMemberModel {
+    pub fn from_json(json: &Value) -> Self {
+        let dl = json.get("dl").and_then(Value::as_object);
+        let dl_value = dl.map(|m| Value::Object(m.clone()));
+        let is_studying = first_bool(json, &["isStudying", "is"])
+            .or_else(|| dl.and_then(|m| bool_opt(m.get("is"))))
+            .unwrap_or(false);
+        let is_paused = first_bool(json, &["isPaused", "ia", "ip"])
+            .or_else(|| {
+                dl.and_then(|m| {
+                    bool_opt(m.get("ia")).or_else(|| bool_opt(m.get("ip")))
+                })
+            })
+            .unwrap_or(false);
+
+        let studicon_id = first_int(json, &["pv", "sd", "si", "studiconID", "studiconId"])
+            .or_else(|| {
+                if json.get("sm").is_some() && json.get("st").is_some() {
+                    first_int(json, &["st"])
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(-1);
+
+        let study_ms = if let Some(ref dl_v) = dl_value {
+            first_int(dl_v, &["sm", "tp"])
+                .or_else(|| {
+                    first_int(json, &["studyMs", "sm", "totalMs"])
+                        .or_else(|| get_int(json, "tm"))
+                })
+                .unwrap_or_else(|| {
+                    let raw = first_int(json, &["st", "tp", "time", "totalTime", "cnt", "duration"])
+                        .unwrap_or(0);
+                    if raw > 0 && raw < 500_000_000 { raw * 1000 } else { raw }
+                })
+        } else {
+            first_int(json, &["studyMs", "sm", "totalMs", "tm"])
+                .unwrap_or_else(|| {
+                    let raw = first_int(json, &["st", "tp", "time", "totalTime", "cnt", "duration"])
+                        .unwrap_or(0);
+                    if raw > 0 && raw < 500_000_000 { raw * 1000 } else { raw }
+                })
+        };
+
+        let current_subject = dl
+            .and_then(|m| m.get("sn").or_else(|| m.get("sb")))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        Self {
+            user_id: first_int(json, &["ud", "userId", "id"]).unwrap_or(0),
+            name: first_str(json, &["n", "name", "nickname"]).trim().to_string(),
+            studicon_id,
+            is_studying,
+            is_paused,
+            study_ms,
+            has_custom_avatar: bool_opt(json.get("hasCustomAvatar")).unwrap_or(false),
+            current_subject,
+        }
+    }
+
+    /// Actively studying, matching Desky's `isStudying && !isPaused`.
+    pub fn is_active(&self) -> bool {
+        self.is_studying && !self.is_paused
+    }
+
+    /// Same URL scheme as `CdnResolver.userAvatarUrl`.
+    pub fn avatar_url(&self) -> String {
+        if self.has_custom_avatar {
+            return format!("{}/user/profile/{}.jpg", crate::constants::MEDIA_CDN_URL, self.user_id);
+        }
+        let pose = if !self.is_studying {
+            "normal1"
+        } else if self.is_paused {
+            "smoke1"
+        } else if self.study_ms >= 36_000_000 {
+            "explosion1"
+        } else if self.study_ms >= 28_800_000 {
+            "fire1"
+        } else if self.study_ms >= 25_200_000 {
+            "ignite2"
+        } else if self.study_ms >= 21_600_000 {
+            "ignite1"
+        } else if self.study_ms >= 18_000_000 {
+            "smoke2"
+        } else if self.study_ms >= 14_400_000 {
+            "smoke1"
+        } else if self.study_ms >= 10_800_000 {
+            "sweat3"
+        } else if self.study_ms >= 7_200_000 {
+            "sweat2"
+        } else if self.study_ms >= 3_600_000 {
+            "sweat1"
+        } else {
+            "normal1"
+        };
+        let id = if self.studicon_id <= 0 { -1 } else { self.studicon_id };
+        format!("{}/sc.v2/{id}/{pose}.png", crate::constants::MEDIA_CDN_URL)
     }
 }
 

@@ -86,6 +86,12 @@ impl AuthRepository {
         }
     }
 
+    /// Shared handle to the API client, for sibling repositories that need
+    /// the same authenticated transport.
+    pub fn new_api(api: &Arc<Mutex<ApiClient>>) -> Self {
+        Self { api: api.clone(), store: Arc::new(Mutex::new(Store::load())) }
+    }
+
     fn with_client<F, T>(&self, f: F) -> Result<T, ApiError>
     where
         F: FnOnce(&ApiClient) -> Result<T, ApiError>,

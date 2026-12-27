@@ -18,6 +18,7 @@ mod background;
 mod config;
 mod constants;
 mod daily_stats;
+mod groups;
 mod localization;
 mod model_utils;
 mod models;
@@ -41,8 +42,10 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::auth::{spawn_auth_thread, AuthCmd};
+use crate::groups::{spawn_group_thread, GroupCmd};
 use crate::offline_sync::{spawn_offline_thread, OfflineCmd};
 use crate::repositories::auth::AuthRepository;
+use crate::repositories::group::GroupRepository;
 use crate::repositories::offline_sync::OfflineSyncRepository;
 use crate::repositories::subject::SubjectRepository;
 use crate::repositories::timer::TimerRepository;
@@ -68,6 +71,13 @@ pub struct MptApp {
     timer_args: Option<TimerArgs>,
     pub(crate) auth_tx: Sender<AuthCmd>,
     pub(crate) offline_tx: Sender<OfflineCmd>,
+    pub(crate) group_tx: Sender<GroupCmd>,
+
+    // Group switcher: selected group id and the dropdown's anchor rect.
+    pub(crate) selected_group_id: Option<i64>,
+    pub(crate) group_menu_rect: Option<egui::Rect>,
+    /// Cached avatar textures, keyed by CDN URL.
+    pub(crate) avatars: std::collections::HashMap<String, egui::TextureHandle>,
 
     // Login form.
     pub(crate) email: String,
@@ -132,6 +142,10 @@ impl MptApp {
             store.clone(),
         ));
         let auth_repo = Arc::new(AuthRepository::new(&store));
+        let group_repo = Arc::new(GroupRepository::new(&store));
+
+        let group_tx = spawn_group_thread(shared.clone(), group_repo);
+        let group_tx_for_auth = group_tx.clone();
 
         let offline_tx = spawn_offline_thread(shared.clone(), offline_repo.clone());
         let offline_tx_for_auth = offline_tx.clone();
@@ -142,6 +156,7 @@ impl MptApp {
             Box::new(move || {
                 // Entering the app: replay any stops queued while signed out.
                 let _ = offline_tx_for_auth.send(OfflineCmd::SyncNow);
+                let _ = group_tx_for_auth.send(GroupCmd::Refresh);
             }),
         );
 
@@ -165,7 +180,11 @@ impl MptApp {
             timer_tx: Arc::new(Mutex::new(None)),
             timer_args,
             auth_tx,
-            offline_tx,
+            offline_tx: offline_tx.clone(),
+            group_tx,
+            selected_group_id: None,
+            group_menu_rect: None,
+            avatars: std::collections::HashMap::new(),
             email: String::new(),
             password: String::new(),
             obscure_password: true,
@@ -312,6 +331,7 @@ impl MptApp {
             let authenticated = self.shared.lock().unwrap().auth.is_authenticated();
             if authenticated {
                 self.send_timer(TimerCmd::RefreshStats);
+                let _ = self.group_tx.send(GroupCmd::Refresh);
             }
         }
         self.focused = focused;
@@ -380,6 +400,9 @@ impl eframe::App for MptApp {
             self.logout_requested = false;
             self.is_mini = false;
             self.all_subjects_rect = None;
+            self.group_menu_rect = None;
+            self.selected_group_id = None;
+            self.avatars.clear();
             self.synced_on_entry = false;
             // Signing out must not throw away a live session: stop records it (or
             // queues it offline), which needs a moment before the worker dies.
@@ -392,6 +415,7 @@ impl eframe::App for MptApp {
                 std::thread::sleep(Duration::from_millis(250));
             }
             self.shutdown_timer();
+            let _ = self.group_tx.send(GroupCmd::Select(None));
             let _ = self.auth_tx.send(AuthCmd::Logout);
         }
 

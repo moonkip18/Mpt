@@ -6,7 +6,7 @@
 use chrono::{DateTime, Local};
 
 use crate::daily_stats::DailyStats;
-use crate::models::{OfflineSessionModel, SubjectModel, UserModel};
+use crate::models::{GroupMemberModel, GroupModel, OfflineSessionModel, SubjectModel, UserModel};
 
 #[derive(Clone, Debug, Default)]
 pub struct AuthState {
@@ -139,6 +139,27 @@ impl OfflineSyncState {
     }
 }
 
+/// Live group presence, polled by the group thread.
+#[derive(Clone, Debug, Default)]
+pub struct GroupsState {
+    /// The groups the signed-in account belongs to, from splash-login `gs`.
+    pub groups: Vec<GroupModel>,
+    /// Active studying members of the selected group, sorted by today's time.
+    pub studying: Vec<GroupMemberModel>,
+    /// Number of members studying now in each group, keyed by group id.
+    pub active_counts: std::collections::HashMap<i64, usize>,
+    pub is_loading: bool,
+    pub last_updated: Option<DateTime<Local>>,
+}
+
+impl GroupsState {
+    /// Keep selection valid when the group list changes or the account signs out.
+    pub fn selected_group(&self, id: Option<i64>) -> Option<&GroupModel> {
+        let id = id?;
+        self.groups.iter().find(|g| g.id == id)
+    }
+}
+
 /// Window-level UI flags (mini player, popups, close-in-progress).
 #[derive(Clone, Debug)]
 pub struct UiFlags {
@@ -163,6 +184,7 @@ pub struct Shared {
     pub auth: AuthState,
     pub timer: TimerState,
     pub offline: OfflineSyncState,
+    pub groups: GroupsState,
     pub ui: UiFlags,
     /// Set once the timer bootstrap (subjects, stats, snapshot restore) ran.
     pub timer_booted: bool,

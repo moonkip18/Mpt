@@ -135,6 +135,18 @@ impl ApiClient {
         self.send(builder)
     }
 
+    /// Fetch raw bytes with the same auth headers, for CDN avatar images.
+    pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        let response = self
+            .build_request(reqwest::Method::GET, url)
+            .send()
+            .map_err(classify_send_error)?;
+        if response.status().as_u16() >= 500 {
+            return Err(ApiError::Http(response.status().as_u16(), String::new()));
+        }
+        response.bytes().map(|b| b.to_vec()).map_err(|e| ApiError::Network(e.to_string()))
+    }
+
     pub fn post(
         &self,
         path: &str,
