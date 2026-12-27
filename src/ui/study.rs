@@ -1232,12 +1232,21 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
                 Stroke::new(1.0, LINE_STRONG),
             );
         }
-        // Green live dot at the avatar's lower-right, like Desky's member card.
-        ui.painter().circle_filled(
-            Pos2::new(cx + avatar_size * 0.38, avatar_y + avatar_size * 0.38),
-            3.0,
-            OK,
-        );
+        // Status dot at the avatar's lower-right: green if live, faint if just
+        // studied today but not currently in a session.
+        if member.is_active() {
+            ui.painter().circle_filled(
+                Pos2::new(cx + avatar_size * 0.38, avatar_y + avatar_size * 0.38),
+                3.0,
+                OK,
+            );
+        } else {
+            ui.painter().circle_stroke(
+                Pos2::new(cx + avatar_size * 0.38, avatar_y + avatar_size * 0.38),
+                2.5,
+                Stroke::new(1.0, INK_FAINT),
+            );
+        }
 
         let name = ellipsize(
             ui,

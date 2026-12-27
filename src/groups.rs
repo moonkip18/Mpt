@@ -147,28 +147,30 @@ impl GroupController {
         let mut counts: HashMap<i64, usize> = HashMap::new();
 
         for group in &groups {
-            let mut members = self.repo.fetch_members(group.id);
-            if members.iter().all(|m| !m.is_studying && !m.is_paused) {
-                // Some accounts get a members feed without live `dl`; fall back
-                // to today's ranks (also whether `is` is populated there).
-                let ranks = self.repo.fetch_today_ranks(group.id);
-                if ranks.iter().any(|m| m.is_studying || m.is_paused) {
-                    members = ranks;
-                }
+            // Fetch today's ranks first — these have the total study time for
+            // today. The live members endpoint often lacks the `dl.sm` field.
+            let mut members = self.repo.fetch_today_ranks(group.id);
+            if members.is_empty() {
+                // Fallback to the live members endpoint if ranks failed.
+                members = self.repo.fetch_members(group.id);
             }
-            let active: Vec<GroupMemberModel> = members
-                .into_iter()
-                .filter(|m| m.is_active())
-                .collect();
-            counts.insert(group.id, active.len());
+
+            // Count how many are actively studying right now (green dot).
+            let live_count = members.iter().filter(|m| m.is_active()).count();
+            counts.insert(group.id, live_count);
+
             if Some(group.id) == selected {
-                let mut active = active;
-                active.sort_by(|a, b| {
+                // Show the top 4 by today's study time, not just those live.
+                let mut top: Vec<GroupMemberModel> = members
+                    .into_iter()
+                    .filter(|m| m.study_ms > 0)
+                    .collect();
+                top.sort_by(|a, b| {
                     b.study_ms
                         .cmp(&a.study_ms)
                         .then_with(|| a.name.cmp(&b.name))
                 });
-                studying = active;
+                studying = top;
             }
         }
 
