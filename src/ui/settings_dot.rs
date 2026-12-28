@@ -1,13 +1,13 @@
-//! The unobtrusive settings dot and its consolidated settings popover.
+//! The settings button and its consolidated settings popover.
 //!
-//! A single faint ~20 px dot with a tiny gear sits in the empty area of the
-//! title bar, just left of the window chrome. Clicking it
-//! opens a compact panel holding every app-level setting: the seasonal snow
-//! feature (on and permanent by default, toggleable here), snowfall density,
-//! the study-day rollover hour, the YPT language and timezone, and offline
-//! mode. Changes persist immediately and take effect without a restart.
+//! A single gear button sits in the title bar beside Minimize, matching the
+//! other window chrome buttons. Clicking it opens a compact panel holding
+//! every app-level setting: the gentle falling snow (on and permanent by
+//! default, toggleable here), snowfall density, the study-day rollover hour,
+//! the YPT timezone, and offline mode. Changes persist immediately and take
+//! effect without a restart.
 //!
-//! The dot and the popover controls borrow Snowhush's polish: eased hover
+//! The button and its controls borrow Snowhush's polish: eased hover
 //! transitions, a gently rotating gear, and damped toggle/slider feedback, all
 //! drawn with plain painter primitives so they cost almost nothing.
 
@@ -30,53 +30,38 @@ fn sid(name: impl std::hash::Hash + std::fmt::Debug) -> Id {
     Id::new(name)
 }
 
-/// Diameter of the small settings dot in the title bar.
-pub(super) const DOT: f32 = 20.0;
-
-/// Paint the settings dot inside `rect` and report a click. `open` gives it a
-/// settled, slightly brighter look while the panel is showing.
-pub fn dot(ctx: &egui::Context, ui: &mut Ui, rect: Rect, open: bool) -> bool {
-    let id = sid("mpt.settings.dot");
+/// A 40×38 chrome button with a small gear, matching the window controls.
+/// Drawn in the title bar next to Minimize. Returns true on click.
+pub fn chrome_button(ctx: &egui::Context, ui: &mut Ui, rect: Rect, open: bool) -> bool {
+    let id = sid("mpt.settings.btn");
     let resp = ui.interact(rect, id, Sense::click());
-    let hover = ctx.animate_bool_with_time(id.with("hover"), resp.hovered() || open, 0.14);
-    let center = rect.center();
-    let r = rect.width().min(rect.height()) * 0.5;
-
-    // At rest the dot is a quiet ring; on hover it lifts softly into the
-    // raised surface and the gear brightens and turns a few degrees.
+    let hover = ctx.animate_bool_with_time(id.with("hover"), resp.hovered() || open, 0.12);
     if hover > 0.002 {
         ui.painter()
-            .circle_filled(center, r, mix(Color32::TRANSPARENT, SURFACE_RAISED, hover));
-        ui.painter().circle_stroke(
-            center,
-            r * 0.94,
-            Stroke::new(1.0, mix(LINE, LINE_STRONG, hover)),
-        );
+            .rect_filled(rect, 0.0, mix(Color32::TRANSPARENT, LINE, hover));
     }
-    let ink = mix(INK_FAINT, INK, hover);
-    let angle = hover * 0.28;
-    draw_gear(ui.painter(), center, r * 0.52, angle, ink);
-
+    let ink = mix(INK_DIM, INK, hover);
+    draw_gear(ui.painter(), rect.center(), 6.2, hover * 0.30, ink);
+    resp.clone().on_hover_text("Settings");
     if resp.hovered() {
         resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
-        resp.clone().on_hover_text("Settings");
     }
     resp.clicked()
 }
 
-/// A tiny eight-tooth gear drawn from primitives so it stays crisp at ~10 px.
+/// A tiny eight-tooth gear drawn from primitives so it stays crisp at ~12 px.
 fn draw_gear(painter: &egui::Painter, center: Pos2, r: f32, angle: f32, color: Color32) {
-    let stroke = Stroke::new(1.0, color);
+    let stroke = Stroke::new(1.1, color);
     painter.circle_stroke(center, r * 0.52, stroke);
     for i in 0..8 {
         let a = angle + i as f32 * std::f32::consts::TAU / 8.0;
         let dir = Vec2::new(a.cos(), a.sin());
-        painter.line_segment([center + dir * (r * 0.62), center + dir * r], stroke);
+        painter.line_segment([center + dir * (r * 0.66), center + dir * r], stroke);
     }
 }
 
-/// The settings popover, anchored to the dot. Call once per frame, near the
-/// end of `MptApp::ui` so it sits above the snow foreground.
+/// The settings popover, anchored to the top-right chrome. Call once per frame
+/// at the end of `MptApp::ui`, above the backdrop.
 pub fn popover(app: &mut MptApp, ctx: &egui::Context) {
     let mut open = app.settings_open;
     if !open {
@@ -88,14 +73,14 @@ pub fn popover(app: &mut MptApp, ctx: &egui::Context) {
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
-        .anchor(Align2::RIGHT_TOP, Vec2::new(-14.0, 44.0))
+        .anchor(Align2::RIGHT_TOP, Vec2::new(-4.0, 42.0))
         .frame(
             egui::Frame::new()
                 .fill(SURFACE_RAISED)
                 .stroke(Stroke::new(1.0, LINE_STRONG))
                 .corner_radius(6.0)
                 .shadow(egui::epaint::Shadow::NONE)
-                .inner_margin(egui::Margin::symmetric(16, 14)),
+                .inner_margin(egui::Margin::symmetric(18, 16)),
         )
         .show(ctx, |ui| body(app, ui));
 
@@ -114,70 +99,148 @@ pub fn popover(app: &mut MptApp, ctx: &egui::Context) {
     app.settings_open = open;
 }
 
-fn body(app: &mut MptApp, ui: &mut Ui) {
-    let width = 250.0f32.min(ui.available_width().max(180.0));
-    ui.set_width(width);
-    let mut y = ui.cursor().min.y;
-    let x0 = ui.cursor().min.x;
-    let mut rect = |dy: f32, h: f32| {
+// ------------------------------------------------------------------ layout
+
+/// Every row's rect, computed in one place so the reserved height always
+/// matches the painted content — this is what keeps the whole panel inside the
+/// window frame.
+struct Rects {
+    head: Rect,
+    close: Rect,
+    rule1: Rect,
+    sec_snow: Rect,
+    snow_toggle: Rect,
+    density_head: Rect,
+    density_pct: Rect,
+    density_slider: Rect,
+    rule2: Rect,
+    sec_study: Rect,
+    day_reset: Rect,
+    timezone: Rect,
+    rule3: Rect,
+    sec_conn: Rect,
+    offline_toggle: Rect,
+    rule4: Rect,
+    foot: Rect,
+}
+
+fn layout(origin: Pos2, width: f32) -> (Rects, f32) {
+    let mut y = origin.y;
+    let x = origin.x;
+    let mut row = |dy: f32, h: f32| {
         y += dy;
-        let r = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(width, h));
+        let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, h));
         y += h;
         r
     };
 
-    // Header: "SETTINGS" in caps, a small close glyph on the right.
-    let head = rect(0.0, 18.0);
-    let galley = ui.painter().layout_job(caps_job("SETTINGS", INK_DIM));
-    ui.painter().galley(head.min, galley, INK_DIM);
+    let head = row(0.0, 18.0);
     let close = Rect::from_min_size(
         Pos2::new(head.max.x - 18.0, head.min.y - 2.0),
         Vec2::new(18.0, 18.0),
     );
-    let close_resp = ui.interact(close, sid("mpt.settings.close"), Sense::click());
+    let rule1 = row(12.0, 1.0);
+
+    let sec_snow = row(12.0, 14.0);
+    let snow_toggle = row(8.0, 26.0);
+    let density_head = row(6.0, 18.0);
+    let density_pct = Rect::from_min_max(
+        Pos2::new(head.max.x - 54.0, density_head.min.y),
+        Pos2::new(head.max.x, density_head.max.y),
+    );
+    let density_slider = row(2.0, 18.0);
+    let rule2 = row(12.0, 1.0);
+
+    let sec_study = row(12.0, 14.0);
+    let day_reset = row(8.0, 26.0);
+    let timezone = row(6.0, 26.0);
+    let rule3 = row(12.0, 1.0);
+
+    let sec_conn = row(12.0, 14.0);
+    let offline_toggle = row(8.0, 26.0);
+    let rule4 = row(12.0, 1.0);
+    let foot = row(8.0, 14.0);
+
+    (
+        Rects {
+            head,
+            close,
+            rule1,
+            sec_snow,
+            snow_toggle,
+            density_head,
+            density_pct,
+            density_slider,
+            rule2,
+            sec_study,
+            day_reset,
+            timezone,
+            rule3,
+            sec_conn,
+            offline_toggle,
+            rule4,
+            foot,
+        },
+        y - origin.y,
+    )
+}
+
+fn body(app: &mut MptApp, ui: &mut Ui) {
+    let width = 248.0f32;
+    ui.set_width(width);
+    // Reserve the exact height first so egui's Window frame wraps all rows.
+    let (_, total) = layout(Pos2::ZERO, width);
+    let (content, _) = ui.allocate_exact_size(Vec2::new(width, total), Sense::hover());
+    let (r, _) = layout(content.min, width);
+
+    // Header: "SETTINGS" in caps, a small close glyph on the right.
+    let galley = ui.painter().layout_job(caps_job("SETTINGS", INK_DIM));
+    ui.painter().galley(r.head.min, galley, INK_DIM);
+    let close_resp = ui.interact(r.close, sid("mpt.settings.close"), Sense::click());
     if close_resp.hovered() {
         close_resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     ui.painter().text(
-        close.center(),
+        r.close.center(),
         Align2::CENTER_CENTER,
         "✕",
         font(11.0, fonts::UI),
-        if close_resp.hovered() { INK } else { INK_FAINT },
+        mix(INK_FAINT, INK, close_resp.hovered() as u8 as f32),
     );
     if close_resp.clicked() {
         app.settings_open = false;
     }
 
-    rule(ui, rect(12.0, 1.0));
+    rule(ui, r.rule1);
 
-    // -- Seasonal snow -------------------------------------------------------
-    label(ui, rect(12.0, 14.0), "SEASONAL SNOW");
+    // -- Falling snow --------------------------------------------------------
+    label(ui, r.sec_snow, "SNOWFALL");
     let snow_enabled = app.settings.snow_enabled;
-    let row = rect(8.0, 26.0);
-    text(ui, row, "Snowfall", if snow_enabled { INK } else { INK_DIM });
-    let sw = switch(ui, row, sid("mpt.settings.snow"), snow_enabled);
+    text(ui, r.snow_toggle, "Snowfall", if snow_enabled { INK } else { INK_DIM });
+    let sw = switch(ui, r.snow_toggle, sid("mpt.settings.snow"), snow_enabled);
     if sw != snow_enabled {
         app.settings.snow_enabled = sw;
         crate::holiday::set_enabled(sw);
-        SettingsState::save_snow_enabled(&mut app.store.lock().unwrap_or_else(|e| e.into_inner()), sw);
+        SettingsState::save_snow_enabled(
+            &mut app.store.lock().unwrap_or_else(|e| e.into_inner()),
+            sw,
+        );
     }
 
     let intensity_enabled = app.settings.snow_enabled;
-    let row = rect(6.0, 28.0);
     let label_color = if intensity_enabled { INK_DIM } else { INK_FAINT };
-    text(ui, row, "Snowfall density", label_color);
+    text(ui, r.density_head, "Density", label_color);
     let pct_text = format!("{}%", app.settings.snow_intensity);
     ui.painter().text(
-        Pos2::new(row.max.x, row.min.y + 6.0),
-        Align2::RIGHT_TOP,
+        Pos2::new(r.density_pct.max.x, r.density_head.center().y),
+        Align2::RIGHT_CENTER,
         &pct_text,
         font(11.0, fonts::MONO),
         label_color,
     );
     let track = Rect::from_min_max(
-        Pos2::new(row.min.x, row.max.y - 8.0),
-        Pos2::new(row.max.x, row.max.y - 4.0),
+        Pos2::new(r.density_slider.min.x, r.density_slider.center().y - 2.0),
+        Pos2::new(r.density_slider.max.x, r.density_slider.center().y + 2.0),
     );
     let value = slider(
         ui,
@@ -198,15 +261,14 @@ fn body(app: &mut MptApp, ui: &mut Ui) {
         }
     }
 
-    rule(ui, rect(12.0, 1.0));
+    rule(ui, r.rule2);
 
     // -- Study day -----------------------------------------------------------
-    label(ui, rect(12.0, 14.0), "STUDY DAY");
-    let row = rect(8.0, 26.0);
-    text(ui, row, "Day resets at", INK_DIM);
+    label(ui, r.sec_study, "STUDY DAY");
+    text(ui, r.day_reset, "Day resets at", INK_DIM);
     let hour = app.settings.day_reset_hour;
     let stepper = Rect::from_min_size(
-        Pos2::new(row.max.x - 96.0, row.min.y + 3.0),
+        Pos2::new(r.day_reset.max.x - 96.0, r.day_reset.min.y + 3.0),
         Vec2::new(96.0, 20.0),
     );
     let new_hour = hour_stepper(ui, stepper, sid("mpt.settings.dayreset"), hour);
@@ -220,29 +282,11 @@ fn body(app: &mut MptApp, ui: &mut Ui) {
         sync_timer_settings(app);
     }
 
-    let row = rect(6.0, 26.0);
-    text(ui, row, "Language", INK_DIM);
-    let lang = app.settings.selected_language.clone();
-    let combo = Rect::from_min_size(
-        Pos2::new(row.max.x - 96.0, row.min.y + 2.0),
-        Vec2::new(96.0, 22.0),
-    );
-    let new_lang = language_combo(ui, combo, sid("mpt.settings.language"), &lang);
-    if new_lang != lang {
-        app.settings.selected_language = new_lang.clone();
-        SettingsState::save_language(
-            &mut app.store.lock().unwrap_or_else(|e| e.into_inner()),
-            &new_lang,
-        );
-        sync_timer_settings(app);
-    }
-
-    let row = rect(6.0, 26.0);
-    text(ui, row, "Timezone", INK_DIM);
+    text(ui, r.timezone, "Timezone", INK_DIM);
     let tz_before = app.settings.timezone.clone();
     let field = Rect::from_min_size(
-        Pos2::new(row.max.x - 120.0, row.min.y + 2.0),
-        Vec2::new(120.0, 22.0),
+        Pos2::new(r.timezone.max.x - 122.0, r.timezone.min.y + 2.0),
+        Vec2::new(122.0, 22.0),
     );
     let resp = ui.put(
         field,
@@ -269,27 +313,25 @@ fn body(app: &mut MptApp, ui: &mut Ui) {
         }
     }
 
-    rule(ui, rect(12.0, 1.0));
+    rule(ui, r.rule3);
 
     // -- Connection ----------------------------------------------------------
-    label(ui, rect(12.0, 14.0), "CONNECTION");
+    label(ui, r.sec_conn, "CONNECTION");
     let offline = app
         .shared
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .offline
         .offline_mode;
-    let row = rect(8.0, 26.0);
-    text(ui, row, "Offline mode", if offline { INK } else { INK_DIM });
-    let sw = switch(ui, row, sid("mpt.settings.offline"), offline);
+    text(ui, r.offline_toggle, "Offline mode", if offline { INK } else { INK_DIM });
+    let sw = switch(ui, r.offline_toggle, sid("mpt.settings.offline"), offline);
     if sw != offline {
         let _ = app.offline_tx.send(OfflineCmd::SetOffline(sw));
     }
 
-    rule(ui, rect(12.0, 1.0));
-    let foot = rect(8.0, 14.0);
+    rule(ui, r.rule4);
     ui.painter().text(
-        Pos2::new(foot.min.x, foot.min.y),
+        r.foot.min,
         Align2::LEFT_TOP,
         "Saved automatically",
         font(10.0, fonts::MONO),
@@ -297,7 +339,7 @@ fn body(app: &mut MptApp, ui: &mut Ui) {
     );
 }
 
-/// Push language / day reset / timezone to the timer worker if it is alive.
+/// Push day reset / language / timezone to the timer worker if it is alive.
 fn sync_timer_settings(app: &MptApp) {
     app.send_timer(TimerCmd::ApplySettings {
         day_reset_hour: app.settings.day_reset_hour,
@@ -356,8 +398,8 @@ fn switch(ui: &mut Ui, row: Rect, id: Id, on: bool) -> bool {
 /// Smooth horizontal slider returning a 0..1 value.
 fn slider(ui: &mut Ui, track: Rect, id: Id, value: f32, enabled: bool) -> f32 {
     let hit = Rect::from_min_max(
-        Pos2::new(track.min.x - 4.0, track.min.y - 6.0),
-        Pos2::new(track.max.x + 4.0, track.max.y + 6.0),
+        Pos2::new(track.min.x - 4.0, track.min.y - 7.0),
+        Pos2::new(track.max.x + 4.0, track.max.y + 7.0),
     );
     let resp = ui.interact(hit, id, Sense::drag());
     let hover = ui
@@ -384,7 +426,7 @@ fn slider(ui: &mut Ui, track: Rect, id: Id, value: f32, enabled: bool) -> f32 {
     }
     let kx = track.min.x + track.width() * val;
     let ky = track.center().y;
-    let kr = 5.0 + hover * 1.2;
+    let kr = 4.6 + hover * 1.2;
     ui.painter().circle_filled(
         Pos2::new(kx, ky),
         kr,
@@ -406,8 +448,8 @@ fn hour_stepper(ui: &mut Ui, rect: Rect, id: Id, hour: i64) -> i64 {
     );
     let l = ui.interact(left, id.with("dec"), Sense::click());
     let r = ui.interact(right, id.with("inc"), Sense::click());
-    let lc = if l.hovered() { INK } else { INK_FAINT };
-    let rc = if r.hovered() { INK } else { INK_FAINT };
+    let lc = mix(INK_FAINT, INK, ui.ctx().animate_bool_with_time(id.with("dh"), l.hovered(), 0.12));
+    let rc = mix(INK_FAINT, INK, ui.ctx().animate_bool_with_time(id.with("rh"), r.hovered(), 0.12));
     ui.painter().text(left.center(), Align2::CENTER_CENTER, "−", font(13.0, fonts::UI), lc);
     ui.painter().text(right.center(), Align2::CENTER_CENTER, "+", font(13.0, fonts::UI), rc);
     if l.hovered() || r.hovered() {
@@ -427,65 +469,5 @@ fn hour_stepper(ui: &mut Ui, rect: Rect, id: Id, hour: i64) -> i64 {
         (hour + 1).rem_euclid(24)
     } else {
         hour
-    }
-}
-
-/// Compact language selector: clicking cycles through the YPT payload codes.
-fn language_combo(ui: &mut Ui, rect: Rect, id: Id, current: &str) -> String {
-    let resp = ui.interact(rect, id, Sense::click());
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(id.with("hover"), resp.hovered(), 0.12);
-    ui.painter().rect_filled(
-        rect,
-        2.0,
-        mix(Color32::TRANSPARENT, SURFACE, hover),
-    );
-    ui.painter().rect_stroke(
-        rect,
-        2.0,
-        Stroke::new(1.0, mix(LINE, LINE_STRONG, hover)),
-        StrokeKind::Inside,
-    );
-    let code = if ["en", "ko", "ja", "zh"].contains(&current) {
-        current
-    } else {
-        "en"
-    };
-    ui.painter().text(
-        Pos2::new(rect.min.x + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        language_name(code),
-        font(11.0, fonts::UI),
-        mix(INK_DIM, INK, hover),
-    );
-    ui.painter().text(
-        Pos2::new(rect.max.x - 7.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        "▾",
-        font(10.0, fonts::UI),
-        INK_FAINT,
-    );
-    if resp.hovered() {
-        resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
-    }
-    if resp.clicked() {
-        match code {
-            "en" => "ko".into(),
-            "ko" => "ja".into(),
-            "ja" => "zh".into(),
-            _ => "en".into(),
-        }
-    } else {
-        current.to_string()
-    }
-}
-
-fn language_name(code: &str) -> &'static str {
-    match code {
-        "ko" => "한국어",
-        "ja" => "日本語",
-        "zh" => "中文",
-        _ => "English",
     }
 }

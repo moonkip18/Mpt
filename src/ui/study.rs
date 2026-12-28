@@ -223,12 +223,6 @@ fn header(ui: &mut Ui, inner: Rect, snap: &Snap) {
         font(20.0, fonts::DISPLAY),
         INK,
     );
-    // holiday:: light snow dusting on the header date
-    crate::holiday::text(
-        crate::holiday::id("header.day"),
-        Rect::from_min_size(Pos2::new(inner.min.x, inner.min.y + 19.0), Vec2::new(200.0, 24.0)),
-    );
-
     let right = inner.max.x;
     let caps = ui.painter().layout_job(caps_job("TODAY", INK_FAINT));
     ui.painter().galley(
@@ -244,14 +238,6 @@ fn header(ui: &mut Ui, inner: Rect, snap: &Snap) {
         format_hm(effective_stats(snap).total_ms),
         font(26.0, fonts::MONO),
         INK,
-    );
-    // holiday:: snow settles on the header TODAY total
-    crate::holiday::text(
-        crate::holiday::id("header.total"),
-        Rect::from_min_max(
-            Pos2::new(right - 110.0, inner.min.y + 15.0),
-            Pos2::new(right, inner.min.y + 44.0),
-        ),
     );
 
     // Rest time and the phone badge share the line under the total.
@@ -330,15 +316,6 @@ fn clock_block(ui: &mut Ui, at: Pos2, width: f32, room: f32, snap: &Snap) {
         clock_galley.clone(),
         if t.is_running { INK } else { INK_DIM },
     );
-    // holiday:: snow falls onto and settles on the big clock numbers
-    crate::holiday::text(
-        crate::holiday::id("clock.time"),
-        Rect::from_min_size(Pos2::new(at.x, top + 58.0), clock_galley.size()),
-    );
-    crate::holiday::text(
-        crate::holiday::id("clock.subject"),
-        Rect::from_min_size(Pos2::new(at.x, top + 22.0), galley.size()),
-    );
 }
 
 fn subject_strip(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap, enabled: bool) {
@@ -374,8 +351,6 @@ fn subject_strip(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap, enabled
             Pos2::new(x, rect.min.y),
             Vec2::new(chip_w, CHIP_HEIGHT),
         );
-        // holiday:: snow settles on each subject chip
-        crate::holiday::shelf(crate::holiday::id_of("chip", subject.id), chip);
         let resp = ui.interact(chip, sid(("mpt.chip", subject.id)), Sense::click());
         let selected = Some(subject.id) == current_id;
         let hovered = resp.hovered() && enabled;
@@ -425,7 +400,6 @@ fn subject_strip(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap, enabled
             Pos2::new(rect.max.x - 30.0, rect.min.y),
             Vec2::new(30.0, CHIP_HEIGHT),
         );
-        crate::holiday::shelf(crate::holiday::id("all.subjects"), btn); // holiday::
         let resp = ui.interact(btn, sid("mpt.all_subjects"), Sense::click());
         let hovered = resp.hovered();
         ui.painter().rect_filled(
@@ -516,8 +490,17 @@ fn all_subjects_menu(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, snap: &
                                     Sense::click(),
                                 );
                                 let selected = Some(subject.id) == current_id;
-                                if resp.hovered() {
-                                    ui.painter().rect_filled(row, 2.0, SURFACE);
+                                let row_hover = ui.ctx().animate_bool_with_time(
+                                    sid(("mpt.subject.row.hover", subject.id)),
+                                    resp.hovered(),
+                                    0.1,
+                                );
+                                if row_hover > 0.002 {
+                                    ui.painter().rect_filled(
+                                        row,
+                                        2.0,
+                                        mix(Color32::TRANSPARENT, SURFACE, row_hover),
+                                    );
                                 }
                                 ui.painter().circle_filled(
                                     Pos2::new(row.min.x + 8.0, row.center().y),
@@ -615,15 +598,24 @@ fn all_subjects_menu(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, snap: &
                                     Vec2::new(ui.available_width(), 30.0),
                                     Sense::click(),
                                 );
-                                if resp.hovered() {
-                                    ui.painter().rect_filled(row, 2.0, SURFACE);
+                                let add_hover = ui.ctx().animate_bool_with_time(
+                                    sid("mpt.add.subject.hover"),
+                                    resp.hovered(),
+                                    0.1,
+                                );
+                                if add_hover > 0.002 {
+                                    ui.painter().rect_filled(
+                                        row,
+                                        2.0,
+                                        mix(Color32::TRANSPARENT, SURFACE, add_hover),
+                                    );
                                 }
                                 ui.painter().text(
                                     Pos2::new(row.min.x + 8.0, row.center().y),
                                     Align2::LEFT_CENTER,
                                     "+ add subject",
                                     font(12.0, fonts::MONO),
-                                    if resp.hovered() { INK } else { INK_FAINT },
+                                    mix(INK_FAINT, INK, add_hover),
                                 );
                                 // Creating is allowed mid-session, like YPT;
                                 // selecting the new subject still waits for idle.
@@ -720,12 +712,17 @@ fn action_button(
         .layout_no_wrap(label.to_string(), font(13.0, fonts::UI_STRONG), INK);
     let width = (galley.size().x + 52.0).max(96.0);
     let rect = Rect::from_min_size(Pos2::new(*x, y), Vec2::new(width, BUTTON_HEIGHT));
-    // holiday:: snow settles on every study action button
-    crate::holiday::shelf(crate::holiday::id(id), rect);
     let resp = ui.interact(rect, sid(("mpt.action", id)), Sense::click());
     let h = ui
         .ctx()
         .animate_bool_with_time(sid(("mpt.action.hover", id)), resp.hovered() && enabled, 0.12);
+    // A brief pressed-in state gives the study controls a tactile click.
+    let press = ui.ctx().animate_bool_with_time(
+        sid(("mpt.action.press", id)),
+        resp.is_pointer_button_down_on() && enabled,
+        0.06,
+    );
+    let paint_rect = rect.shrink(press * 1.2);
 
     let (bg, fg, border) = if !enabled {
         (SURFACE, INK_FAINT, None)
@@ -747,21 +744,16 @@ fn action_button(
         }
     };
 
-    ui.painter().rect_filled(rect, 2.0, bg);
+    ui.painter().rect_filled(paint_rect, 2.0, bg);
     if let Some(border) = border {
         ui.painter()
-            .rect_stroke(rect, 2.0, Stroke::new(1.0, border), StrokeKind::Inside);
+            .rect_stroke(paint_rect, 2.0, Stroke::new(1.0, border), StrokeKind::Inside);
     }
     // galley() only colours PLACEHOLDER runs — the ink baked in above would
     // win and leave a light label on the light primary slab. Override.
-    ui.painter().galley_with_override_text_color(
-        Pos2::new(
-            rect.center().x - galley.size().x / 2.0,
-            rect.center().y - galley.size().y / 2.0,
-        ),
-        galley,
-        fg,
-    );
+    // Nudge the label with the button so it moves as one surface on press.
+    let label_pos = paint_rect.center() - galley.size() * 0.5;
+    ui.painter().galley_with_override_text_color(label_pos, galley, fg);
 
     if enabled {
         resp.clone()
@@ -773,7 +765,6 @@ fn action_button(
 }
 
 fn notice_line(app: &mut MptApp, ui: &mut Ui, rect: Rect, notice: &str) {
-    crate::holiday::text(crate::holiday::id("notice"), rect); // holiday::
     ui.painter().text(
         Pos2::new(rect.min.x, rect.min.y + 2.0),
         Align2::LEFT_TOP,
@@ -833,12 +824,6 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
         font(11.0, fonts::MONO),
         INK_FAINT,
     );
-    // holiday:: snow dusts the panel header and compact total
-    crate::holiday::text(
-        crate::holiday::id("panel.caps"),
-        Rect::from_min_size(Pos2::new(inner.min.x, inner.min.y), Vec2::new(inner.width(), 16.0)),
-    );
-
     // Reserve the footer, group presence block and offline strip before the
     // subject list gets its height. The group block sits just above the footer
     // (the lower part of the right tab), where there is room without pushing
@@ -917,11 +902,6 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
                         let track_y = row_rect.min.y + 27.0;
                         let x0 = row_rect.min.x + 8.0;
                         let x1 = row_rect.max.x - 8.0;
-                        // holiday:: snow gathers along each subject's bar track
-                        crate::holiday::line(
-                            crate::holiday::id_of("panel.bar", row.id.unwrap_or(-1)),
-                            Rect::from_min_max(Pos2::new(x0, track_y), Pos2::new(x1, track_y + 2.0)),
-                        );
                         ui.painter().rect_filled(
                             Rect::from_min_max(
                                 Pos2::new(x0, track_y),
@@ -980,7 +960,6 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
             Pos2::new(inner.max.x, y + 1.0),
         );
         ui.painter().rect_filled(offline_line, 0.0, LINE);
-        crate::holiday::line(crate::holiday::id("offline.line"), offline_line); // holiday::
         y += 7.0;
         let strip_rect = Rect::from_min_max(
             Pos2::new(inner.min.x, y - 2.0),
@@ -1001,10 +980,17 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
             "offline mode".to_string()
         };
         let resp = ui.interact(strip_rect, sid("mpt.offline.strip"), Sense::click());
-        if resp.hovered() {
-            ui.painter()
-                .rect_filled(strip_rect, 2.0, mix(Color32::TRANSPARENT, SURFACE, 1.0));
+        let strip_hover = ui
+            .ctx()
+            .animate_bool_with_time(sid("mpt.offline.strip.hover"), resp.hovered(), 0.12);
+        if strip_hover > 0.002 {
+            ui.painter().rect_filled(
+                strip_rect,
+                2.0,
+                mix(Color32::TRANSPARENT, SURFACE, strip_hover),
+            );
         }
+        resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
         // The dot is accent-coloured in offline mode (an intentional choice),
         // faint when only the queue is left from a dropped connection.
         let dot = if mode { ACCENT } else { INK_FAINT };
@@ -1021,7 +1007,7 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
             Align2::RIGHT_TOP,
             if mode { "turn off" } else { "turn on" },
             font(11.0, fonts::MONO),
-            if resp.hovered() { INK } else { INK_FAINT },
+            mix(INK_FAINT, INK, strip_hover),
         );
         if resp.clicked() {
             let _ = app.offline_tx.send(OfflineCmd::SetOffline(!mode));
@@ -1035,7 +1021,6 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
         Pos2::new(inner.max.x, footer_top + 1.0),
     );
     ui.painter().rect_filled(footer_line, 0.0, LINE);
-    crate::holiday::line(crate::holiday::id("footer.line"), footer_line); // holiday::
     ui.painter().text(
         Pos2::new(inner.min.x, footer_top + 12.0),
         Align2::LEFT_TOP,
@@ -1059,15 +1044,18 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
         Pos2::new(inner.max.x - 22.0, footer_top + 12.0),
         Vec2::new(22.0, 22.0),
     );
-    crate::holiday::shelf(crate::holiday::id("footer.logout"), logout); // holiday::
     let resp = ui.interact(logout, sid("mpt.logout"), Sense::click());
+    let logout_hover = ui
+        .ctx()
+        .animate_bool_with_time(sid("mpt.logout.hover"), resp.hovered(), 0.12);
     ui.painter().text(
         logout.center(),
         Align2::CENTER_CENTER,
         "⎋",
         font(14.0, fonts::UI),
-        if resp.hovered() { INK } else { INK_FAINT },
+        mix(INK_FAINT, INK, logout_hover),
     );
+    resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.clone().on_hover_text("Sign out");
     if resp.clicked() {
         app.logout_requested = true;
@@ -1104,7 +1092,6 @@ fn update_button(app: &mut MptApp, ui: &mut Ui, rect: Rect) {
     if !visible {
         return;
     }
-    crate::holiday::shelf(crate::holiday::id("footer.update"), rect); // holiday::
 
     // Downloading: an inline progress bar with live percentage and speed.
     if let crate::updater::UpdateState::Downloading {
@@ -1202,15 +1189,19 @@ fn update_button(app: &mut MptApp, ui: &mut Ui, rect: Rect) {
     };
 
     let resp = ui.interact(rect, sid("mpt.update"), Sense::click());
-    let hover = resp.hovered() && clickable;
+    let hover = ui.ctx().animate_bool_with_time(
+        sid("mpt.update.hover"),
+        resp.hovered() && clickable,
+        0.12,
+    );
     ui.painter().text(
         Pos2::new(rect.right(), rect.center().y),
         Align2::RIGHT_CENTER,
         label,
         font(11.0, fonts::MONO),
-        if hover { Color32::WHITE } else { ACCENT },
+        mix(ACCENT, Color32::WHITE, hover),
     );
-    if hover {
+    if clickable {
         resp.clone()
             .on_hover_cursor(egui::CursorIcon::PointingHand);
     }
@@ -1257,7 +1248,6 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
         Pos2::new(rect.max.x, rect.min.y + 1.0),
     );
     ui.painter().rect_filled(group_line, 0.0, LINE);
-    crate::holiday::line(crate::holiday::id("group.line"), group_line); // holiday::
 
     // Tab strip: the selected group plus small dots for the others; clicking
     // anywhere on the tab opens the full group switcher.
@@ -1265,7 +1255,6 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
         Pos2::new(rect.min.x, rect.min.y + 8.0),
         Vec2::new(rect.width(), GROUP_TAB_HEIGHT),
     );
-    crate::holiday::shelf(crate::holiday::id("group.tab"), tab); // holiday::
     let resp = ui.interact(tab, sid("mpt.group.tab"), Sense::click());
     let hover = ui
         .ctx()
@@ -1330,7 +1319,7 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
         Align2::RIGHT_CENTER,
         "›",
         font(16.0, fonts::UI),
-        if resp.hovered() { INK } else { INK_DIM },
+        mix(INK_DIM, INK, hover),
     );
     resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.clicked() {
@@ -1387,18 +1376,6 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
         let avatar_y = row.min.y + avatar_size * 0.5 + 4.0;
         let center = Pos2::new(cx, avatar_y);
 
-        // holiday:: snow rests on the studicon (and its hat) and on the time
-        crate::holiday::shelf(
-            crate::holiday::id_of("group.avatar", i as i64),
-            Rect::from_center_size(center, Vec2::splat(avatar_size)),
-        );
-        crate::holiday::text(
-            crate::holiday::id_of("group.time", i as i64),
-            Rect::from_min_size(
-                Pos2::new(cx - slot_w * 0.5, row.min.y + avatar_size + 22.0),
-                Vec2::new(slot_w, 14.0),
-            ),
-        );
 
         // Draw the studicon character
         draw_studicon(ui, center, avatar_size, member, time);
@@ -1798,9 +1775,6 @@ fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
     let btn_y = inner.center().y - 18.0;
     let play_rect = Rect::from_min_size(Pos2::new(inner.max.x - 72.0, btn_y), Vec2::splat(36.0));
     let stop_rect = Rect::from_min_size(Pos2::new(inner.max.x - 36.0, btn_y), Vec2::splat(36.0));
-    // holiday:: snow settles on the mini player's buttons
-    crate::holiday::shelf(crate::holiday::id("mini.play"), play_rect);
-    crate::holiday::shelf(crate::holiday::id("mini.stop"), stop_rect);
 
     // Subject line, ellipsized to the room left of the actions like Flutter's
     // Flexible text inside the Expanded column.
@@ -1844,16 +1818,6 @@ fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
         clock_galley.clone(),
         if running { INK } else { INK_DIM },
     );
-    // holiday:: snow dusts the mini clock and subject
-    crate::holiday::text(
-        crate::holiday::id("mini.clock"),
-        Rect::from_min_size(Pos2::new(inner.min.x, clock_top), clock_galley.size()),
-    );
-    crate::holiday::text(
-        crate::holiday::id("mini.subject"),
-        Rect::from_min_size(Pos2::new(text_x, block_top), subject_galley.size()),
-    );
-
     // Starting needs a subject; pausing and stopping always work.
     let play_enabled = !busy && (running || resting || t.current_subject.is_some());
 
@@ -1867,11 +1831,20 @@ fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
     }
 
     let play_resp = ui.interact(play_rect, sid("mpt.mini.play"), Sense::click());
-    if play_resp.hovered() && play_enabled {
-        ui.painter().rect_filled(play_rect, 2.0, LINE);
+    let play_hover = ui.ctx().animate_bool_with_time(
+        sid("mpt.mini.play.hover"),
+        play_resp.hovered() && play_enabled,
+        0.12,
+    );
+    if play_hover > 0.002 {
+        ui.painter()
+            .rect_filled(play_rect, 2.0, mix(Color32::TRANSPARENT, LINE, play_hover));
+    }
+    if play_enabled {
+        play_resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     // Drawn rather than typed: no font can turn these into boxes.
-    let icon = if play_enabled { INK } else { INK_FAINT };
+    let icon = mix(INK_FAINT, INK, if play_enabled { 1.0 } else { 0.0 });
     let c = play_rect.center();
     if resting || !running {
         ui.painter().add(egui::Shape::convex_polygon(
@@ -1902,8 +1875,17 @@ fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
 
     let stop_enabled = !busy && (running || resting);
     let stop_resp = ui.interact(stop_rect, sid("mpt.mini.stop"), Sense::click());
-    if stop_resp.hovered() && stop_enabled {
-        ui.painter().rect_filled(stop_rect, 2.0, ACCENT_SOFT);
+    let stop_hover = ui.ctx().animate_bool_with_time(
+        sid("mpt.mini.stop.hover"),
+        stop_resp.hovered() && stop_enabled,
+        0.12,
+    );
+    if stop_hover > 0.002 {
+        ui.painter()
+            .rect_filled(stop_rect, 2.0, mix(Color32::TRANSPARENT, ACCENT_SOFT, stop_hover));
+    }
+    if stop_enabled {
+        stop_resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     ui.painter().rect_filled(
         Rect::from_center_size(stop_rect.center(), Vec2::splat(10.0)),

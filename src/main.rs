@@ -532,9 +532,6 @@ impl eframe::App for MptApp {
                     ui::loaded_settle(&self.loaded_at, ui);
                     ui::study::home_screen(self, &ctx, ui);
                 }
-                // holiday:: settled snow + near flakes rest on the UI surfaces
-                // registered during this frame's draw.
-                self.background.paint_snow_foreground(ui, authenticated);
             });
 
         // holiday:: consolidated settings popover sits above the snow foreground.

@@ -161,10 +161,10 @@ impl Background {
             );
         }
 
-        // holiday:: far/mid snow falls in this same world, before the screen
+        // holiday:: subtle snow falls in this same world, before the screen
         // content and before the vignette, so it shares the backdrop's depth.
         if let Some(snow) = &self.snow {
-            snow.paint_backdrop(painter, rect, dim);
+            snow.paint(painter, rect, dim);
             if crate::holiday::enabled() {
                 ui.ctx().request_repaint_after(crate::holiday::REPAINT_INTERVAL);
             }
@@ -213,19 +213,4 @@ impl Background {
         }
     }
 
-    /// holiday:: called after the UI has drawn and registered its snow-catching
-    /// surfaces. Ingests those surfaces, then paints settled snow and near
-    /// flakes on top of the numbers, buttons, hairlines and edges they hit.
-    pub fn paint_snow_foreground(&mut self, ui: &mut Ui, settled: bool) {
-        let Some(snow) = &mut self.snow else {
-            return;
-        };
-        snow.ingest();
-        let rect = ui.max_rect();
-        let dim = if settled { 0.42 } else { 1.0 };
-        snow.paint_settled(ui.painter(), rect, dim);
-        if crate::holiday::enabled() {
-            ui.ctx().request_repaint_after(crate::holiday::REPAINT_INTERVAL);
-        }
-    }
 }

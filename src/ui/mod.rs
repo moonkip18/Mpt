@@ -47,8 +47,6 @@ pub fn caps_lift(galley_height: f32, font_size: f32) -> f32 {
 pub fn hairline(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, LINE);
-    // holiday:: snow gathers along the hairline
-    crate::holiday::line(crate::holiday::id("hairline"), rect);
 }
 
 pub fn dot(ui: &mut Ui, diameter: f32, color: Color32) {
@@ -79,10 +77,13 @@ fn chrome_button(ui: &mut Ui, rect: Rect, id: Id, icon: &str, tooltip: &str, dan
     let hover = ui
         .ctx()
         .animate_bool_with_time(id.with("hover"), resp.hovered(), 0.12);
+    let press = ui
+        .ctx()
+        .animate_bool_with_time(id.with("press"), resp.is_pointer_button_down_on(), 0.06);
     if hover > 0.002 {
         let target = if danger { ACCENT_SOFT } else { LINE };
         ui.painter()
-            .rect_filled(rect, 0.0, mix(Color32::TRANSPARENT, target, hover));
+            .rect_filled(rect, 0.0, mix(Color32::TRANSPARENT, target, hover * (1.0 - 0.25 * press)));
         resp.clone().on_hover_text(tooltip);
     }
     ui.painter().text(
@@ -90,10 +91,8 @@ fn chrome_button(ui: &mut Ui, rect: Rect, id: Id, icon: &str, tooltip: &str, dan
         Align2::CENTER_CENTER,
         icon,
         font(15.0, fonts::UI),
-        mix(INK_DIM, INK, hover),
+        mix(INK_DIM, INK, hover.max(press * 0.6)),
     );
-    // holiday:: snow can settle on the chrome buttons
-    crate::holiday::shelf(crate::holiday::id(tooltip), rect);
     resp.clicked()
 }
 
@@ -145,7 +144,8 @@ pub fn title_bar(
 ) -> TitleActions {
     let mut actions = TitleActions::default();
     let height = 38.0;
-    let button_count = if show_mini_toggle { 5 } else { 4 };
+    // Settings button is part of the chrome group, next to Minimize.
+    let button_count = if show_mini_toggle { 6 } else { 5 };
     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
 
     let buttons_left = bar.max.x - 4.0 - button_count as f32 * 40.0;
@@ -159,20 +159,6 @@ pub fn title_bar(
     if drag.double_clicked() {
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-    }
-
-    // Unobtrusive settings dot in the empty stretch just left of the chrome
-    // buttons. Added after the drag area so it wins hit-testing on its rect.
-    let dot_size = settings_dot::DOT;
-    let dot_rect = Rect::from_min_size(
-        Pos2::new(
-            buttons_left - 8.0 - dot_size - 6.0,
-            bar.center().y - dot_size * 0.5,
-        ),
-        Vec2::splat(dot_size),
-    );
-    if settings_dot::dot(ctx, ui, dot_rect, settings_open) {
-        actions.settings = true;
     }
 
     let mut x = bar.min.x + 16.0;
@@ -198,9 +184,10 @@ pub fn title_bar(
         INK_DIM,
     );
 
-    // Right-aligned: close, maximize/restore, minimize, then the mini player.
+    // Right-aligned: close, maximize/restore, minimize, settings, mini player.
     let mut right = bar.max.x - 4.0;
-    let button = |icon: &str, tip: &str, danger: bool, ui: &mut Ui, right: &mut f32| {        let rect = Rect::from_min_size(Pos2::new(*right - 40.0, bar.min.y), Vec2::new(40.0, height));
+    let button = |icon: &str, tip: &str, danger: bool, ui: &mut Ui, right: &mut f32| {
+        let rect = Rect::from_min_size(Pos2::new(*right - 40.0, bar.min.y), Vec2::new(40.0, height));
         *right -= 40.0;
         chrome_button(ui, rect, sid(("mpt.title.btn", tip)), icon, tip, danger)
     };
@@ -219,6 +206,12 @@ pub fn title_bar(
     }
     if button(ICON_MINIMIZE, "Minimize", false, ui, &mut right) {
         actions.minimize = true;
+    }
+    // Settings button sits directly beside Minimize, matching the chrome.
+    let settings_rect = Rect::from_min_size(Pos2::new(right - 40.0, bar.min.y), Vec2::new(40.0, height));
+    right -= 40.0;
+    if settings_dot::chrome_button(ctx, ui, settings_rect, settings_open) {
+        actions.settings = true;
     }
     if show_mini_toggle {
         let (icon, tip) = if is_mini {
@@ -369,8 +362,6 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         font(38.0, fonts::DISPLAY),
         INK,
     );
-    // holiday:: snow settles on the login headline
-    crate::holiday::text(crate::holiday::id("login.head"), head_rect);
     let sub_rect = rect(10.0, 42.0);
     let sub_job = LayoutJob::simple(
         "Your timer and subjects stay in sync with the phone app. \
@@ -385,7 +376,6 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
 
     // E-mail.
     let email_rect = rect(32.0, 46.0);
-    crate::holiday::shelf(crate::holiday::id("login.email"), email_rect); // holiday::
     let mut submit = false;
     let email_resp = put_field(
         ui,
@@ -402,7 +392,6 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
 
     // Password, with the reveal eye on the right edge.
     let pw_rect = rect(12.0, 46.0);
-    crate::holiday::shelf(crate::holiday::id("login.password"), pw_rect); // holiday::
     let pw_resp = put_field(
         ui,
         pw_rect,
@@ -420,8 +409,11 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         pw_rect.max,
     );
     let eye_resp = ui.interact(eye_rect, sid("mpt.login.reveal"), Sense::click());
+    let eye_hover = ui
+        .ctx()
+        .animate_bool_with_time(sid("mpt.login.reveal.hover"), eye_resp.hovered(), 0.12);
     if eye_resp.hovered() {
-        eye_resp.clone().on_hover_text("Show password");
+        eye_resp.clone().on_hover_text(if app.obscure_password { "Show password" } else { "Hide password" });
         eye_resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     let eye = if app.obscure_password { "👁" } else { "🙈" };
@@ -430,7 +422,7 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         Align2::CENTER_CENTER,
         eye,
         font(15.0, fonts::UI),
-        INK_FAINT,
+        mix(INK_FAINT, INK, eye_hover),
     );
     if eye_resp.clicked() {
         app.obscure_password = !app.obscure_password;
@@ -459,7 +451,6 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
 
     // Primary action.
     let btn_rect = rect(38.0, 46.0);
-    crate::holiday::shelf(crate::holiday::id("login.submit"), btn_rect); // holiday::
     let btn_resp = ui.interact(btn_rect, sid("mpt.login.submit"), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(
         sid("mpt.login.submit.hover"),
@@ -493,7 +484,6 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
     // Ghost Google button, only when a client id is configured.
     if app.google_enabled {
         let g_rect = rect(10.0, 46.0);
-        crate::holiday::shelf(crate::holiday::id("login.google"), g_rect); // holiday::
         let g_resp = ui.interact(g_rect, sid("mpt.login.google"), Sense::click());
         let g_hover = ui.ctx().animate_bool_with_time(
             sid("mpt.login.google.hover"),
@@ -522,7 +512,6 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
 
     // Footer note.
     let foot_rect = rect(26.0, 40.0);
-    crate::holiday::text(crate::holiday::id("login.footer"), foot_rect); // holiday::
     let foot_job = LayoutJob::simple(
         "This is an unofficial desktop client. Use the same account \
          you already have on Yeolpumta."
