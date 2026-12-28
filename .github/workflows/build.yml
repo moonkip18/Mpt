@@ -75,6 +75,7 @@ jobs:
             - Dynamic accumulation: falling flakes collide with the app's own surfaces and gradually gather into soft drifts along the bottom lines and edges, hairlines, the clock and header numbers, the study buttons, subject chips, stat bars and every section. Piles slump, slough off ledge ends and cascade onto lower surfaces before settling into a natural equilibrium. Near flakes pass in front of the UI so you can watch them land; far flakes drift behind it for depth.
             - Small Santa hats on the animated studicon characters, drawn in the app's own red accent.
             - All holiday code is isolated in `src/holiday.rs` behind a single `HOLIDAY_ENABLED` flag, so the theme can be toggled off or removed cleanly in the next update. No external assets or new dependencies.
+            - Improved in-app auto-update: checks for a newer release on every launch (and again when returning to the app after a cooldown). The update button now shows an inline progress bar with live percentage and download speed, then switches to a Restart button that applies the update on click.
 
             Assets: Mpt-windows-x64.zip (portable), Mpt.exe (used by the in-app updater), and Mpt-Setup-1.2.3.exe (per-user installer).
 

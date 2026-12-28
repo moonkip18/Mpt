@@ -27,6 +27,7 @@ Plus a **mini player**: the same window, shrunk to 360×148 and pinned on top, w
 - A quiet Christmas theme: slow, gentle snowfall that lives in the app's own drifting backdrop (painted behind the UI, sharing its depth and dimming rather than sitting on top as an overlay), plus small Santa hats on the studicon characters.
 - The snow is dynamic, not static: flakes fall in three depth layers, land on the surfaces of the app, and gradually accumulate into soft drifts along the bottom lines and edges, the hairlines and dividers, the clock and header numbers, the study buttons, subject chips, stat bars and every section of the app. Piles slump and avalanche, slough off the ends of ledges and cascade onto whatever is below, and settle into a cosy equilibrium instead of growing forever. Near flakes pass in front of the UI so you can watch them land, while far flakes drift behind it for depth.
 - Everything holiday-related is isolated in `src/holiday.rs` behind a single `HOLIDAY_ENABLED` flag — flip it off (or delete the module and its `holiday::` call sites) to remove the theme cleanly in a future release. No extra assets or dependencies.
+- Improved in-app auto-update: checks GitHub for a newer release on every launch (and again when returning to the app after a cooldown). Clicking the update label shows an inline progress bar with live percentage and download speed; when the download finishes, a **Restart** button replaces it and applies the update on click.
 
 ## Earlier in 1.2.2
 

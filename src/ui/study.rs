@@ -1074,19 +1074,22 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
     }
 
     update_button(app, ui, Rect::from_min_max(
-        Pos2::new(inner.min.x + 180.0, footer_top + 12.0),
+        Pos2::new(inner.min.x + 130.0, footer_top + 10.0),
         Pos2::new(inner.max.x - 34.0, footer_top + 34.0),
     ));
 
     let _ = ctx;
 }
 
-/// Update control at the footer's right edge, hidden unless a newer release
-/// is actually available. The check runs once at startup, silently; only
-/// Available, Ready and Failed ever paint.
+/// Update control at the footer's right edge. The check runs on every launch,
+/// so a newer release lights this up as soon as the app opens. Clicking the
+/// update label starts the download and reveals an inline progress bar with
+/// live percentage and speed; when the download finishes, a Restart button
+/// replaces it and applies the update on click.
 fn update_button(app: &mut MptApp, ui: &mut Ui, rect: Rect) {
     let state = app.update.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    // Repaint while the state can move on its own (progress line).
+    // The download worker publishes progress and speed asynchronously; keep
+    // repainting while it runs so the readout is real time.
     if matches!(state, crate::updater::UpdateState::Downloading { .. }) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     }
@@ -1094,6 +1097,7 @@ fn update_button(app: &mut MptApp, ui: &mut Ui, rect: Rect) {
     let visible = matches!(
         state,
         crate::updater::UpdateState::Available { .. }
+            | crate::updater::UpdateState::Downloading { .. }
             | crate::updater::UpdateState::Ready
             | crate::updater::UpdateState::Failed(_)
     );
@@ -1102,17 +1106,98 @@ fn update_button(app: &mut MptApp, ui: &mut Ui, rect: Rect) {
     }
     crate::holiday::shelf(crate::holiday::id("footer.update"), rect); // holiday::
 
-    let (label, text_color, clickable): (String, Color32, bool) = match &state {
-        crate::updater::UpdateState::Available { version, .. } => {
-            (format!("update to {version}"), ACCENT, true)
-        }
-        crate::updater::UpdateState::Downloading { progress } => (
-            format!("updating… {}", (progress * 100.0) as u32),
+    // Downloading: an inline progress bar with live percentage and speed.
+    if let crate::updater::UpdateState::Downloading {
+        progress,
+        speed,
+        done,
+        total,
+    } = &state
+    {
+        let pct = (progress.clamp(0.0, 1.0) * 100.0) as u32;
+        let rate = crate::updater::format_speed(*speed);
+        let label = if *total > 0 {
+            format!("{pct}% · {rate}")
+        } else {
+            format!("downloading · {rate}")
+        };
+        ui.painter().text(
+            Pos2::new(rect.right(), rect.min.y),
+            Align2::RIGHT_TOP,
+            label,
+            font(10.5, fonts::MONO),
             INK_DIM,
-            false,
-        ),
-        crate::updater::UpdateState::Ready => ("restart to finish".into(), ACCENT, true),
-        crate::updater::UpdateState::Failed(_) => ("retry update".into(), ACCENT, true),
+        );
+        // Track + filled bar just under the label, right-aligned to the footer.
+        let bar_y = rect.max.y - 4.0;
+        let track = Rect::from_min_max(
+            Pos2::new(rect.min.x, bar_y),
+            Pos2::new(rect.max.x, bar_y + 3.0),
+        );
+        ui.painter().rect_filled(track, 1.5, LINE);
+        let fill = if *total > 0 {
+            progress.clamp(0.0, 1.0)
+        } else {
+            // Indeterminate sweep when the server omits Content-Length.
+            ((ui.input(|i| i.time) * 1.2).sin().abs() * 0.35 + 0.1) as f32
+        };
+        let w = rect.width() * fill;
+        if w > 0.5 {
+            ui.painter().rect_filled(
+                Rect::from_min_size(Pos2::new(rect.max.x - w, bar_y), Vec2::new(w, 3.0)),
+                1.5,
+                ACCENT,
+            );
+        }
+        let tip = if *total > 0 {
+            format!(
+                "{} of {} · {rate}",
+                crate::updater::format_bytes(*done),
+                crate::updater::format_bytes(*total)
+            )
+        } else {
+            format!("{} · {rate}", crate::updater::format_bytes(*done))
+        };
+        ui.interact(rect, sid("mpt.update"), Sense::hover())
+            .on_hover_text(tip);
+        return;
+    }
+
+    // Ready: a distinct Restart button that swaps and relaunches the exe.
+    if state == crate::updater::UpdateState::Ready {
+        let btn = Rect::from_min_max(
+            Pos2::new(rect.right() - 72.0, rect.min.y),
+            Pos2::new(rect.right(), rect.max.y),
+        );
+        let resp = ui.interact(btn, sid("mpt.update"), Sense::click());
+        let hover = resp.hovered();
+        ui.painter().rect_filled(
+            btn,
+            3.0,
+            mix(SYNAPSE, Color32::WHITE, if hover { 0.35 } else { 0.0 }),
+        );
+        ui.painter().text(
+            btn.center(),
+            Align2::CENTER_CENTER,
+            "Restart",
+            font(11.0, fonts::UI_STRONG),
+            BACKGROUND,
+        );
+        resp.clone()
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.clone().on_hover_text("Restart to apply the update");
+        if resp.clicked() {
+            crate::updater::apply(app.update.clone());
+        }
+        return;
+    }
+
+    // Available / Failed: a quiet text action on the right edge.
+    let (label, clickable) = match &state {
+        crate::updater::UpdateState::Available { version, .. } => {
+            (format!("update to {version}"), true)
+        }
+        crate::updater::UpdateState::Failed(_) => ("retry update".into(), true),
         _ => return,
     };
 
@@ -1123,23 +1208,19 @@ fn update_button(app: &mut MptApp, ui: &mut Ui, rect: Rect) {
         Align2::RIGHT_CENTER,
         label,
         font(11.0, fonts::MONO),
-        if hover { Color32::WHITE } else { text_color },
+        if hover { Color32::WHITE } else { ACCENT },
     );
-    if let crate::updater::UpdateState::Downloading { progress } = &state {
-        // 2 px progress line under the label, like the day bars.
-        let w = rect.width() * progress.clamp(0.0, 1.0);
-        ui.painter().rect_filled(
-            Rect::from_min_size(Pos2::new(rect.right() - w, rect.max.y + 2.0), Vec2::new(w, 2.0)),
-            0.0,
-            ACCENT,
-        );
-    }
     if hover {
-        if let crate::updater::UpdateState::Failed(e) = &state {
+        resp.clone()
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if let crate::updater::UpdateState::Failed(e) = &state {
+        if resp.hovered() {
             resp.clone().on_hover_text(e.clone());
-        } else if let crate::updater::UpdateState::Available { size, .. } = &state {
-            resp.clone()
-                .on_hover_text(format!("{:.1} MB", *size as f32 / 1_048_576.0));
+        }
+    } else if let crate::updater::UpdateState::Available { size, .. } = &state {
+        if resp.hovered() {
+            resp.clone().on_hover_text(format!("{:.1} MB", *size as f32 / 1_048_576.0));
         }
     }
 
@@ -1152,9 +1233,6 @@ fn update_button(app: &mut MptApp, ui: &mut Ui, rect: Rect) {
         }
         crate::updater::UpdateState::Available { url, sha256, .. } => {
             crate::updater::download(app.update.clone(), url, sha256);
-        }
-        crate::updater::UpdateState::Ready => {
-            crate::updater::apply(app.update.clone());
         }
         _ => {}
     }

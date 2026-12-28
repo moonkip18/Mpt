@@ -110,6 +110,9 @@ pub struct MptApp {
     focused: bool,
 
     background: background::Background,
+    /// Last time we checked GitHub for a newer release; on every launch we
+    /// check immediately, and re-check on focus gain after a short cooldown.
+    last_update_check: Option<Instant>,
     /// The window has been placed once (eframe does not centre on its own).
     positioned: bool,
     /// When the timer thread first reported real data; drives the one-shot
@@ -181,8 +184,8 @@ impl MptApp {
             settings,
         });
 
-        // Quiet startup probe: lights the footer control only if a newer
-        // release is actually published.
+        // Check for a newer release every time the app is opened. A newer
+        // release lights the footer control; failures stay quiet at startup.
         let update: updater::UpdateShared = Arc::new(Mutex::new(updater::UpdateState::Idle));
         updater::check_quiet(update.clone());
 
@@ -214,6 +217,7 @@ impl MptApp {
             close_saw_busy: false,
             focused: true,
             background: background::Background::new(),
+            last_update_check: Some(Instant::now()),
             positioned: false,
             loaded_at: None,
             update,
@@ -377,6 +381,23 @@ impl MptApp {
                 if self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline() {
                     let _ = self.offline_tx.send(OfflineCmd::Probe);
                 }
+            }
+            // Re-check for a newer release when the app is brought back, so a
+            // long-running instance still picks up updates. Cooldown avoids
+            // hammering GitHub on every alt-tab.
+            let stale = self
+                .last_update_check
+                .map(|t| t.elapsed() >= Duration::from_secs(300))
+                .unwrap_or(true);
+            let busy = matches!(
+                *self.update.lock().unwrap_or_else(|e| e.into_inner()),
+                updater::UpdateState::Available { .. }
+                    | updater::UpdateState::Downloading { .. }
+                    | updater::UpdateState::Ready
+            );
+            if stale && !busy {
+                self.last_update_check = Some(Instant::now());
+                updater::check_quiet(self.update.clone());
             }
         }
         self.focused = focused;

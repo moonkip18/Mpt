@@ -30,10 +30,41 @@ pub enum UpdateState {
         /// SHA-256 hex digest from the GitHub release asset, when provided.
         sha256: Option<String>,
     },
-    Downloading { progress: f32 },
+    /// Downloading: 0..1 fraction plus live transfer rate and byte counters
+    /// for the inline progress readout. `total` is 0 when unknown.
+    Downloading {
+        progress: f32,
+        speed: f64,
+        done: u64,
+        total: u64,
+    },
     /// Downloaded and staged next to the exe; a click restarts into it.
     Ready,
     Failed(String),
+}
+
+/// Human-readable transfer rate for the inline download readout.
+pub fn format_speed(bytes_per_sec: f64) -> String {
+    if bytes_per_sec >= 1_000_000.0 {
+        format!("{:.1} MB/s", bytes_per_sec / 1_000_000.0)
+    } else if bytes_per_sec >= 1_000.0 {
+        format!("{:.0} KB/s", bytes_per_sec / 1_000.0)
+    } else if bytes_per_sec > 0.0 {
+        format!("{:.0} B/s", bytes_per_sec)
+    } else {
+        "…".into()
+    }
+}
+
+/// Human-readable byte count for the download tooltip.
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// Where the worker stands for the UI to poll each frame.
@@ -171,7 +202,15 @@ pub fn download(state: UpdateShared, url: String, sha256: Option<String>) {
             set(&state, UpdateState::Failed("could not locate the exe".into()));
             return;
         };
-        set(&state, UpdateState::Downloading { progress: 0.0 });
+        set(
+            &state,
+            UpdateState::Downloading {
+                progress: 0.0,
+                speed: 0.0,
+                done: 0,
+                total: 0,
+            },
+        );
         match download_blocking(&url, &new_path, &state, sha256.as_deref()) {
             Ok(()) => set(&state, UpdateState::Ready),
             Err(e) => {
@@ -205,6 +244,10 @@ fn download_blocking(
         .map_err(|e| format!("could not write next to the exe: {e}"))?;
     let mut hasher = Sha256::new();
     let mut done: u64 = 0;
+    // Rolling ~0.4 s window for a smooth, real-time speed readout.
+    let mut window_start = std::time::Instant::now();
+    let mut window_done: u64 = 0;
+    let mut speed: f64 = 0.0;
     use std::io::{Read, Write};
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -215,8 +258,33 @@ fn download_blocking(
         file.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
         hasher.update(&buffer[..n]);
         done += n as u64;
-        let progress = if total > 0 { done as f32 / total as f32 } else { 0.0 };
-        set(state, UpdateState::Downloading { progress });
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(window_start).as_secs_f64();
+        if elapsed >= 0.35 {
+            let instant = (done - window_done) as f64 / elapsed;
+            // Exponential moving average so the number does not jitter wildly.
+            speed = if speed <= 0.0 {
+                instant
+            } else {
+                speed * 0.45 + instant * 0.55
+            };
+            window_start = now;
+            window_done = done;
+        }
+        let progress = if total > 0 {
+            (done as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        set(
+            state,
+            UpdateState::Downloading {
+                progress,
+                speed,
+                done,
+                total,
+            },
+        );
     }
     file.flush().ok();
     drop(file);
