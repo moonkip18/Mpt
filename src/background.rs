@@ -30,7 +30,7 @@ pub struct Background {
 }
 
 impl Background {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context) -> Self {
         // Small LCG: repeatable layout, no dependency, no OS entropy needed.
         let mut seed: u32 = 0x9E37_79B9;
         let mut next = || {
@@ -57,15 +57,15 @@ impl Background {
         Self {
             motes,
             last_time: 0.0,
-            snow: crate::holiday::HOLIDAY_ENABLED.then(crate::holiday::Snow::new),
+            snow: crate::holiday::HOLIDAY_ENABLED.then(|| crate::holiday::Snow::new(ctx)),
         }
     }
 
-    fn advance(&mut self, dt: f32, rect: egui::Rect) {
+    fn advance(&mut self, dt: f32, rect: egui::Rect, cursor: Option<egui::Vec2>) {
         let dt = dt.clamp(0.0, 0.1);
         if let Some(snow) = &mut self.snow {
             // holiday:: advance the snow field + surface accumulation
-            snow.advance(dt, rect);
+            snow.advance(dt, rect, cursor);
         }
         for m in &mut self.motes {
             m.x += m.vx * dt;
@@ -91,10 +91,15 @@ impl Background {
         if rect.width() < 2.0 || rect.height() < 2.0 {
             return;
         }
-        let time = ui.input(|i| i.time);
+        let (time, cursor) = ui.input(|i| {
+            (
+                i.time,
+                i.pointer.hover_pos().map(|p| p.to_vec2()),
+            )
+        });
         let dt = (time - self.last_time) as f32;
         self.last_time = time;
-        self.advance(dt, rect);
+        self.advance(dt, rect, cursor);
 
         let painter = ui.painter();
         let dim = if settled { 0.42 } else { 1.0 };
@@ -160,7 +165,9 @@ impl Background {
         // content and before the vignette, so it shares the backdrop's depth.
         if let Some(snow) = &self.snow {
             snow.paint_backdrop(painter, rect, dim);
-            ui.ctx().request_repaint_after(crate::holiday::REPAINT_INTERVAL);
+            if crate::holiday::enabled() {
+                ui.ctx().request_repaint_after(crate::holiday::REPAINT_INTERVAL);
+            }
         }
 
         // Vignette: darken the outer band in thin strips (cheap, no shader).
@@ -217,6 +224,8 @@ impl Background {
         let rect = ui.max_rect();
         let dim = if settled { 0.42 } else { 1.0 };
         snow.paint_settled(ui.painter(), rect, dim);
-        ui.ctx().request_repaint_after(crate::holiday::REPAINT_INTERVAL);
+        if crate::holiday::enabled() {
+            ui.ctx().request_repaint_after(crate::holiday::REPAINT_INTERVAL);
+        }
     }
 }

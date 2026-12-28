@@ -1,6 +1,7 @@
 //! Frameless chrome, boot, and login. Same hierarchy and metrics as the
 //! Flutter screens this replaced.
 
+pub mod settings_dot;
 pub mod study;
 
 use eframe::egui::{
@@ -105,10 +106,15 @@ pub struct TitleActions {
     pub unmaximize: bool,
     pub close: bool,
     pub toggle_mini: bool,
+    pub settings: bool,
 }
 
 impl TitleActions {
     pub fn apply(&self, app: &mut MptApp, ctx: &egui::Context) {
+        if self.settings {
+            app.settings_open = !app.settings_open;
+            app.settings_just_opened = app.settings_open;
+        }
         if self.minimize {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
@@ -135,6 +141,7 @@ pub fn title_bar(
     logo: Option<&egui::TextureHandle>,
     show_mini_toggle: bool,
     is_mini: bool,
+    settings_open: bool,
 ) -> TitleActions {
     let mut actions = TitleActions::default();
     let height = 38.0;
@@ -152,6 +159,20 @@ pub fn title_bar(
     if drag.double_clicked() {
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+
+    // Unobtrusive settings dot in the empty stretch just left of the chrome
+    // buttons. Added after the drag area so it wins hit-testing on its rect.
+    let dot_size = settings_dot::DOT;
+    let dot_rect = Rect::from_min_size(
+        Pos2::new(
+            buttons_left - 8.0 - dot_size - 6.0,
+            bar.center().y - dot_size * 0.5,
+        ),
+        Vec2::splat(dot_size),
+    );
+    if settings_dot::dot(ctx, ui, dot_rect, settings_open) {
+        actions.settings = true;
     }
 
     let mut x = bar.min.x + 16.0;
@@ -225,7 +246,7 @@ pub fn boot_screen(app: &mut MptApp, ui: &mut Ui) {
 
 /// Login: title bar, ground gradient, a centered 360 px column.
 pub fn login_screen(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui) {
-    let actions = title_bar(ctx, ui, app.logo.as_ref(), false, false);
+    let actions = title_bar(ctx, ui, app.logo.as_ref(), false, false, app.settings_open);
     hairline(ui);
 
     let body_size = ui.available_size_before_wrap();

@@ -6,6 +6,11 @@ use crate::store::Store;
 const LANGUAGE_KEY: &str = "mpt_language";
 const DAY_RESET_KEY: &str = "mpt_day_reset_hour";
 const TIMEZONE_KEY: &str = "mpt_timezone";
+const SNOW_ENABLED_KEY: &str = "mpt_snow_enabled";
+const SNOW_INTENSITY_KEY: &str = "mpt_snow_intensity";
+
+/// Default snow intensity on a 0..100 scale (gentle, never distracting).
+pub const DEFAULT_SNOW_INTENSITY: i64 = 62;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsState {
@@ -15,6 +20,10 @@ pub struct SettingsState {
     pub day_reset_hour: i64,
     /// IANA zone sent to YPT when a study day or session is computed.
     pub timezone: String,
+    /// Holiday snowfall / interaction; on and permanent by default, toggleable.
+    pub snow_enabled: bool,
+    /// Snowfall density, 0..100, exposed as a percentage in the settings dot.
+    pub snow_intensity: i64,
 }
 
 impl Default for SettingsState {
@@ -23,6 +32,8 @@ impl Default for SettingsState {
             selected_language: DEFAULT_LANGUAGE.into(),
             day_reset_hour: crate::utils::study_date::DEFAULT_RESET_HOUR as i64,
             timezone: DEFAULT_TIMEZONE.into(),
+            snow_enabled: true,
+            snow_intensity: DEFAULT_SNOW_INTENSITY,
         }
     }
 }
@@ -41,6 +52,12 @@ impl SettingsState {
                 .prefs_get_string(TIMEZONE_KEY)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| DEFAULT_TIMEZONE.into()),
+            // Absent key means "never touched": keep the feature on permanently.
+            snow_enabled: store.prefs_get_bool(SNOW_ENABLED_KEY).unwrap_or(true),
+            snow_intensity: store
+                .prefs_get_int(SNOW_INTENSITY_KEY)
+                .map(|v| v.clamp(0, 100))
+                .unwrap_or(DEFAULT_SNOW_INTENSITY),
         }
     }
 
@@ -65,6 +82,16 @@ impl SettingsState {
             return;
         }
         store.prefs_set_string(TIMEZONE_KEY, timezone);
+        store.flush();
+    }
+
+    pub fn save_snow_enabled(store: &mut Store, enabled: bool) {
+        store.prefs_set_bool(SNOW_ENABLED_KEY, enabled);
+        store.flush();
+    }
+
+    pub fn save_snow_intensity(store: &mut Store, intensity: i64) {
+        store.prefs_set_int(SNOW_INTENSITY_KEY, intensity.clamp(0, 100));
         store.flush();
     }
 }

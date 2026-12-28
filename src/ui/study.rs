@@ -99,7 +99,7 @@ fn effective_stats(snap: &Snap) -> crate::daily_stats::DailyStats {
 /// Entry point from `main`.
 pub fn home_screen(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui) {
     let booted = app.shared.lock().unwrap_or_else(|e| e.into_inner()).timer_booted;
-    let actions = title_bar(ctx, ui, app.logo.as_ref(), true, app.is_mini);
+    let actions = title_bar(ctx, ui, app.logo.as_ref(), true, app.is_mini, app.settings_open);
     hairline(ui);
 
     if !booted {
@@ -1595,7 +1595,7 @@ fn draw_studicon(ui: &mut Ui, center: Pos2, size: f32, member: &GroupMemberModel
     }
 
     // holiday:: small Santa hat on each studicon.
-    if crate::holiday::HOLIDAY_ENABLED {
+    if crate::holiday::enabled() {
         crate::holiday::draw_hat(painter, center, r, time);
     }
 }

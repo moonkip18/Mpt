@@ -59,6 +59,10 @@ impl Store {
         self.prefs.get(key).and_then(|v| v.as_i64())
     }
 
+    pub fn prefs_get_bool(&self, key: &str) -> Option<bool> {
+        self.prefs.get(key).and_then(|v| v.as_bool())
+    }
+
     pub fn prefs_get_string_list(&self, key: &str) -> Vec<String> {
         self.prefs
             .get(key)
@@ -74,6 +78,11 @@ impl Store {
 
     pub fn prefs_set_int(&mut self, key: &str, value: i64) {
         self.prefs.insert(key.to_string(), Value::Number(value.into()));
+        self.prefs_dirty = true;
+    }
+
+    pub fn prefs_set_bool(&mut self, key: &str, value: bool) {
+        self.prefs.insert(key.to_string(), Value::Bool(value));
         self.prefs_dirty = true;
     }
 

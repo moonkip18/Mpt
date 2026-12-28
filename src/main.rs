@@ -92,6 +92,13 @@ pub struct MptApp {
     restore_size: [f32; 2],
     restore_position: Option<egui::Pos2>,
 
+    // Consolidated settings dot + persisted app settings.
+    pub(crate) settings_open: bool,
+    /// Skip the popover's click-outside dismissal on the frame it opens.
+    pub(crate) settings_just_opened: bool,
+    pub(crate) settings: SettingsState,
+    pub(crate) store: Arc<Mutex<store::Store>>,
+
     // Study-screen overlays.
     pub(crate) all_subjects_rect: Option<egui::Rect>,
     pub(crate) logout_requested: bool,
@@ -144,6 +151,9 @@ impl MptApp {
         let store = Arc::new(Mutex::new(store::Store::load()));
         let settings = SettingsState::from_store(&store.lock().unwrap_or_else(|e| e.into_inner()));
         let day_reset_hour = settings.day_reset_hour;
+        // Persisted settings drive the runtime holiday switches on every launch.
+        holiday::set_enabled(settings.snow_enabled);
+        holiday::set_intensity(settings.snow_intensity);
         let shared = Arc::new(Mutex::new(Shared::default()));
 
         let timer_repo = Arc::new(TimerRepository::new(&store));
@@ -181,7 +191,7 @@ impl MptApp {
                 offline: offline_repo,
                 session_store: store.clone(),
             }),
-            settings,
+            settings: settings.clone(),
         });
 
         // Check for a newer release every time the app is opened. A newer
@@ -216,7 +226,11 @@ impl MptApp {
             close_started: None,
             close_saw_busy: false,
             focused: true,
-            background: background::Background::new(),
+            background: background::Background::new(&cc.egui_ctx),
+            settings_open: false,
+            settings_just_opened: false,
+            settings,
+            store: store.clone(),
             last_update_check: Some(Instant::now()),
             positioned: false,
             loaded_at: None,
@@ -523,6 +537,8 @@ impl eframe::App for MptApp {
                 self.background.paint_snow_foreground(ui, authenticated);
             });
 
+        // holiday:: consolidated settings popover sits above the snow foreground.
+        ui::settings_dot::popover(self, &ctx);
         self.resize_edges(&ctx, ui);
     }
 }
