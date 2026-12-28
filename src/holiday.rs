@@ -24,10 +24,12 @@ use eframe::egui::{self, Color32, Mesh, Pos2, Rect, Shape, Stroke, TextureHandle
 /// Compile-time switch for the whole holiday theme. Flip to `false` to disable.
 pub const HOLIDAY_ENABLED: bool = true;
 
-/// Runtime switch, persisted by the settings dot. Defaults to on and permanent.
+/// Runtime switch, persisted by the settings panel. Defaults to on and permanent.
 static SNOW_ENABLED: AtomicBool = AtomicBool::new(true);
-/// Snowfall density on a 0..100 scale, persisted by the settings dot.
-static SNOW_INTENSITY: AtomicU32 = AtomicU32::new(62);
+/// Snowfall density on a 0..100 scale, persisted by the settings panel.
+static SNOW_INTENSITY: AtomicU32 = AtomicU32::new(100);
+/// Snowflake opacity on a 0..100 scale, persisted by the settings panel.
+static SNOW_OPACITY: AtomicU32 = AtomicU32::new(85);
 
 /// Gentle ~30 fps repaint cadence while snow is falling. Slow enough to stay
 /// quiet on the CPU, smooth enough that the drift reads as continuous.
@@ -49,9 +51,22 @@ pub fn intensity() -> i64 {
     SNOW_INTENSITY.load(Ordering::Relaxed) as i64
 }
 
+pub fn set_opacity(value: i64) {
+    SNOW_OPACITY.store(value.clamp(0, 100) as u32, Ordering::Relaxed);
+}
+
+pub fn opacity() -> i64 {
+    SNOW_OPACITY.load(Ordering::Relaxed) as i64
+}
+
 /// Fraction of the full flake field that is active, 0..1.
 fn density() -> f32 {
     (intensity() as f32 / 100.0).clamp(0.0, 1.0)
+}
+
+/// Opacity multiplier, 0..1, from the settings panel.
+fn opacity_scale() -> f32 {
+    (opacity() as f32 / 100.0).clamp(0.0, 1.0)
 }
 
 const FLAKE_COUNT: usize = 88;
@@ -145,8 +160,8 @@ impl Snow {
                     drift_amp: (0.004 + depth * 0.009) * (0.6 + next() * 0.8),
                     drift_freq: 0.22 + next() * 0.40,
                     phase,
-                    size: 3.0 + depth * 5.0 + next() * 0.8,
-                    alpha: 26.0 + depth * 54.0,
+                    size: 5.0 + depth * 8.0 + next() * 1.5,
+                    alpha: 95.0 + depth * 130.0,
                     sprite: (phase * 13.7) as usize % 4,
                     spin: (0.22 + next() * 0.5) * if next() < 0.5 { -1.0 } else { 1.0 },
                     push: Vec2::ZERO,
@@ -297,7 +312,11 @@ impl Snow {
         );
         let flutter = (f.phase * 2.0 + self.time * (f.drift_freq * 1.7)).sin();
         let size = f.size * (0.96 + 0.08 * flutter);
-        let alpha = (f.alpha * dim * (0.86 + 0.14 * flutter)).clamp(0.0, 255.0) as u8;
+        // `dim` steps the backdrop back on the study screen (0.42); snow gets
+        // a much gentler dim so the falling crystals stay the visual focus.
+        // The user's opacity setting scales the whole field uniformly.
+        let light = (0.55 + 0.45 * dim) * opacity_scale();
+        let alpha = (f.alpha * light * (0.86 + 0.14 * flutter)).clamp(0.0, 255.0) as u8;
         if alpha == 0 {
             return;
         }

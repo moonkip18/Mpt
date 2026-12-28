@@ -22,7 +22,13 @@ Five things, on purpose:
 
 Plus a **mini player**: the same window, shrunk to 360×148 and pinned on top, with subject, clock and the two actions that matter.
 
-## What's new in 1.2.3
+## What's new in 1.2.4
+
+- Fixed the settings panel so the close glyph, Escape, and clicking outside reliably dismiss it.
+- Snowfall is now clearly visible by default: snow is on at launch, density defaults to 100%, and a new **Opacity** slider (default 85%) lets you tune how bright the falling crystals are. Flakes are slightly larger and brighter while the backdrop still steps back behind the study UI, so the falling snow stays the focus.
+- Aligned every settings row's controls to a consistent right margin so the panel reads cleanly.
+
+## Earlier in 1.2.3
 
 - A **settings button** (a small gear beside Minimize in the title bar) consolidates every app-level setting in one place: gentle snowfall (on and permanent by default, toggleable at any time), snowfall density, the study-day rollover hour, the YPT timezone, and offline mode. Changes save automatically and take effect immediately, with eased, damped control animations.
 - A quiet Christmas theme: small, subtle snowfall that lives in the app's own drifting backdrop (painted behind the UI, sharing its depth and dimming rather than sitting on top as an overlay), plus small Santa hats on the studicon characters.

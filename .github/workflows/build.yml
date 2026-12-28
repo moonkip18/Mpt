@@ -68,7 +68,18 @@ jobs:
             Mpt.exe
             Mpt-Setup-*.exe
           body: |
-            This is version 1.2.3 — a small, reversible Christmas theme on top of 1.2.2.
+            This is version 1.2.4 — settings and snowfall polish on top of 1.2.3.
+
+            Fixed:
+            - The settings panel now closes reliably via the close glyph, Escape, or clicking outside.
+            - Snowfall is on by default and clearly visible: density defaults to 100% and a new Opacity slider (default 85%) controls how bright the falling crystals are. Flakes are slightly larger and brighter while the backdrop still steps back behind the study UI.
+            - Settings rows now align their controls to a consistent right margin.
+
+            Assets: Mpt-windows-x64.zip (portable), Mpt.exe (used by the in-app updater), and Mpt-Setup-1.2.4.exe (per-user installer).
+
+            ---
+
+            Earlier in 1.2.3 — a small, reversible Christmas theme on top of 1.2.2.
 
             Added:
             - A settings button beside Minimize in the title bar that consolidates every app-level setting (snowfall on/off, snowfall density, study-day rollover hour, YPT timezone, offline mode). The snow feature is on and permanent by default and can be switched off from the button; all settings persist automatically and take effect immediately.

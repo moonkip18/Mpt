@@ -3,9 +3,9 @@
 //! A single gear button sits in the title bar beside Minimize, matching the
 //! other window chrome buttons. Clicking it opens a compact panel holding
 //! every app-level setting: the gentle falling snow (on and permanent by
-//! default, toggleable here), snowfall density, the study-day rollover hour,
-//! the YPT timezone, and offline mode. Changes persist immediately and take
-//! effect without a restart.
+//! default, toggleable here), snowfall density, snowflake opacity, the
+//! study-day rollover hour, the YPT timezone, and offline mode. Changes persist
+//! immediately and take effect without a restart.
 //!
 //! The button and its controls borrow Snowhush's polish: eased hover
 //! transitions, a gently rotating gear, and damped toggle/slider feedback, all
@@ -68,11 +68,11 @@ pub fn popover(app: &mut MptApp, ctx: &egui::Context) {
         return;
     }
 
+    let mut close_clicked = false;
     let resp = Window::new("mpt.settings.popover")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .open(&mut open)
         .anchor(Align2::RIGHT_TOP, Vec2::new(-4.0, 42.0))
         .frame(
             egui::Frame::new()
@@ -82,8 +82,11 @@ pub fn popover(app: &mut MptApp, ctx: &egui::Context) {
                 .shadow(egui::epaint::Shadow::NONE)
                 .inner_margin(egui::Margin::symmetric(18, 16)),
         )
-        .show(ctx, |ui| body(app, ui));
+        .show(ctx, |ui| body(app, ui, &mut close_clicked));
 
+    if close_clicked {
+        open = false;
+    }
     let just_opened = app.settings_just_opened;
     app.settings_just_opened = false;
     if !just_opened {
@@ -113,6 +116,9 @@ struct Rects {
     density_head: Rect,
     density_pct: Rect,
     density_slider: Rect,
+    opacity_head: Rect,
+    opacity_pct: Rect,
+    opacity_slider: Rect,
     rule2: Rect,
     sec_study: Rect,
     day_reset: Rect,
@@ -149,6 +155,12 @@ fn layout(origin: Pos2, width: f32) -> (Rects, f32) {
         Pos2::new(head.max.x, density_head.max.y),
     );
     let density_slider = row(2.0, 18.0);
+    let opacity_head = row(6.0, 18.0);
+    let opacity_pct = Rect::from_min_max(
+        Pos2::new(head.max.x - 54.0, opacity_head.min.y),
+        Pos2::new(head.max.x, opacity_head.max.y),
+    );
+    let opacity_slider = row(2.0, 18.0);
     let rule2 = row(12.0, 1.0);
 
     let sec_study = row(12.0, 14.0);
@@ -171,6 +183,9 @@ fn layout(origin: Pos2, width: f32) -> (Rects, f32) {
             density_head,
             density_pct,
             density_slider,
+            opacity_head,
+            opacity_pct,
+            opacity_slider,
             rule2,
             sec_study,
             day_reset,
@@ -185,7 +200,7 @@ fn layout(origin: Pos2, width: f32) -> (Rects, f32) {
     )
 }
 
-fn body(app: &mut MptApp, ui: &mut Ui) {
+fn body(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     let width = 248.0f32;
     ui.set_width(width);
     // Reserve the exact height first so egui's Window frame wraps all rows.
@@ -208,7 +223,7 @@ fn body(app: &mut MptApp, ui: &mut Ui) {
         mix(INK_FAINT, INK, close_resp.hovered() as u8 as f32),
     );
     if close_resp.clicked() {
-        app.settings_open = false;
+        *close_clicked = true;
     }
 
     rule(ui, r.rule1);
@@ -257,6 +272,38 @@ fn body(app: &mut MptApp, ui: &mut Ui) {
             SettingsState::save_snow_intensity(
                 &mut app.store.lock().unwrap_or_else(|e| e.into_inner()),
                 new_int,
+            );
+        }
+    }
+
+    text(ui, r.opacity_head, "Opacity", label_color);
+    let op_text = format!("{}%", app.settings.snow_opacity);
+    ui.painter().text(
+        Pos2::new(r.opacity_pct.max.x, r.opacity_head.center().y),
+        Align2::RIGHT_CENTER,
+        &op_text,
+        font(11.0, fonts::MONO),
+        label_color,
+    );
+    let op_track = Rect::from_min_max(
+        Pos2::new(r.opacity_slider.min.x, r.opacity_slider.center().y - 2.0),
+        Pos2::new(r.opacity_slider.max.x, r.opacity_slider.center().y + 2.0),
+    );
+    let op_value = slider(
+        ui,
+        op_track,
+        sid("mpt.settings.opacity"),
+        app.settings.snow_opacity as f32 / 100.0,
+        intensity_enabled,
+    );
+    if intensity_enabled {
+        let new_op = (op_value * 100.0).round() as i64;
+        if new_op != app.settings.snow_opacity {
+            app.settings.snow_opacity = new_op;
+            crate::holiday::set_opacity(new_op);
+            SettingsState::save_snow_opacity(
+                &mut app.store.lock().unwrap_or_else(|e| e.into_inner()),
+                new_op,
             );
         }
     }

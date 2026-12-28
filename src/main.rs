@@ -154,6 +154,7 @@ impl MptApp {
         // Persisted settings drive the runtime holiday switches on every launch.
         holiday::set_enabled(settings.snow_enabled);
         holiday::set_intensity(settings.snow_intensity);
+        holiday::set_opacity(settings.snow_opacity);
         let shared = Arc::new(Mutex::new(Shared::default()));
 
         let timer_repo = Arc::new(TimerRepository::new(&store));

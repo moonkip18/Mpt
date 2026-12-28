@@ -8,9 +8,12 @@ const DAY_RESET_KEY: &str = "mpt_day_reset_hour";
 const TIMEZONE_KEY: &str = "mpt_timezone";
 const SNOW_ENABLED_KEY: &str = "mpt_snow_enabled";
 const SNOW_INTENSITY_KEY: &str = "mpt_snow_intensity";
+const SNOW_OPACITY_KEY: &str = "mpt_snow_opacity";
 
-/// Default snow intensity on a 0..100 scale (gentle, never distracting).
-pub const DEFAULT_SNOW_INTENSITY: i64 = 62;
+/// Default snow density on a 0..100 scale (full field of flakes).
+pub const DEFAULT_SNOW_INTENSITY: i64 = 100;
+/// Default snow opacity on a 0..100 scale (clearly visible, not washed out).
+pub const DEFAULT_SNOW_OPACITY: i64 = 85;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsState {
@@ -22,8 +25,10 @@ pub struct SettingsState {
     pub timezone: String,
     /// Holiday snowfall / interaction; on and permanent by default, toggleable.
     pub snow_enabled: bool,
-    /// Snowfall density, 0..100, exposed as a percentage in the settings dot.
+    /// Snowfall density, 0..100, exposed as a percentage in the settings panel.
     pub snow_intensity: i64,
+    /// Snowflake opacity, 0..100, exposed as a percentage in the settings panel.
+    pub snow_opacity: i64,
 }
 
 impl Default for SettingsState {
@@ -34,6 +39,7 @@ impl Default for SettingsState {
             timezone: DEFAULT_TIMEZONE.into(),
             snow_enabled: true,
             snow_intensity: DEFAULT_SNOW_INTENSITY,
+            snow_opacity: DEFAULT_SNOW_OPACITY,
         }
     }
 }
@@ -58,6 +64,10 @@ impl SettingsState {
                 .prefs_get_int(SNOW_INTENSITY_KEY)
                 .map(|v| v.clamp(0, 100))
                 .unwrap_or(DEFAULT_SNOW_INTENSITY),
+            snow_opacity: store
+                .prefs_get_int(SNOW_OPACITY_KEY)
+                .map(|v| v.clamp(0, 100))
+                .unwrap_or(DEFAULT_SNOW_OPACITY),
         }
     }
 
@@ -92,6 +102,11 @@ impl SettingsState {
 
     pub fn save_snow_intensity(store: &mut Store, intensity: i64) {
         store.prefs_set_int(SNOW_INTENSITY_KEY, intensity.clamp(0, 100));
+        store.flush();
+    }
+
+    pub fn save_snow_opacity(store: &mut Store, opacity: i64) {
+        store.prefs_set_int(SNOW_OPACITY_KEY, opacity.clamp(0, 100));
         store.flush();
     }
 }
