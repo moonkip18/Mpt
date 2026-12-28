@@ -68,7 +68,19 @@ jobs:
             Mpt.exe
             Mpt-Setup-*.exe
           body: |
-            This is version 1.2.2 — reliability and correctness fixes on top of 1.2.1.
+            This is version 1.2.3 — a small, reversible Christmas theme on top of 1.2.2.
+
+            Added:
+            - Slow, gentle snowfall that lives inside the app's own drifting backdrop — painted behind the UI, sharing its depth, dimming and vignette rather than floating over the screen as an overlay. Three depth layers with parallax, a soft shared breeze, per-flake sway and flutter, and out-of-focus halos on near flakes for a natural feel.
+            - Dynamic accumulation: falling flakes collide with the app's own surfaces and gradually gather into soft drifts along the bottom lines and edges, hairlines, the clock and header numbers, the study buttons, subject chips, stat bars and every section. Piles slump, slough off ledge ends and cascade onto lower surfaces before settling into a natural equilibrium. Near flakes pass in front of the UI so you can watch them land; far flakes drift behind it for depth.
+            - Small Santa hats on the animated studicon characters, drawn in the app's own red accent.
+            - All holiday code is isolated in `src/holiday.rs` behind a single `HOLIDAY_ENABLED` flag, so the theme can be toggled off or removed cleanly in the next update. No external assets or new dependencies.
+
+            Assets: Mpt-windows-x64.zip (portable), Mpt.exe (used by the in-app updater), and Mpt-Setup-1.2.3.exe (per-user installer).
+
+            ---
+
+            Earlier in 1.2.2 — reliability and correctness fixes on top of 1.2.1.
 
             Fixed:
             - Offline auto-replay now makes a real authenticated health check, so a dropped connection no longer exits offline mode prematurely and burns through the retry cap on queued sessions.

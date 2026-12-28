@@ -22,7 +22,13 @@ Five things, on purpose:
 
 Plus a **mini player**: the same window, shrunk to 360×148 and pinned on top, with subject, clock and the two actions that matter.
 
-## What's new in 1.2.2
+## What's new in 1.2.3
+
+- A quiet Christmas theme: slow, gentle snowfall that lives in the app's own drifting backdrop (painted behind the UI, sharing its depth and dimming rather than sitting on top as an overlay), plus small Santa hats on the studicon characters.
+- The snow is dynamic, not static: flakes fall in three depth layers, land on the surfaces of the app, and gradually accumulate into soft drifts along the bottom lines and edges, the hairlines and dividers, the clock and header numbers, the study buttons, subject chips, stat bars and every section of the app. Piles slump and avalanche, slough off the ends of ledges and cascade onto whatever is below, and settle into a cosy equilibrium instead of growing forever. Near flakes pass in front of the UI so you can watch them land, while far flakes drift behind it for depth.
+- Everything holiday-related is isolated in `src/holiday.rs` behind a single `HOLIDAY_ENABLED` flag — flip it off (or delete the module and its `holiday::` call sites) to remove the theme cleanly in a future release. No extra assets or dependencies.
+
+## Earlier in 1.2.2
 
 - Fixed offline auto-replay: the connectivity probe now makes a real authenticated request, so a dropped connection no longer exits offline mode prematurely and burns through the retry cap on queued sessions.
 - Enqueues from the timer thread now refresh the offline worker's shared queue immediately, so queued stops show up in the panel and trigger replay without waiting for the next launch.

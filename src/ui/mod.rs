@@ -46,6 +46,8 @@ pub fn caps_lift(galley_height: f32, font_size: f32) -> f32 {
 pub fn hairline(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, LINE);
+    // holiday:: snow gathers along the hairline
+    crate::holiday::line(crate::holiday::id("hairline"), rect);
 }
 
 pub fn dot(ui: &mut Ui, diameter: f32, color: Color32) {
@@ -89,6 +91,8 @@ fn chrome_button(ui: &mut Ui, rect: Rect, id: Id, icon: &str, tooltip: &str, dan
         font(15.0, fonts::UI),
         mix(INK_DIM, INK, hover),
     );
+    // holiday:: snow can settle on the chrome buttons
+    crate::holiday::shelf(crate::holiday::id(tooltip), rect);
     resp.clicked()
 }
 
@@ -344,6 +348,8 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         font(38.0, fonts::DISPLAY),
         INK,
     );
+    // holiday:: snow settles on the login headline
+    crate::holiday::text(crate::holiday::id("login.head"), head_rect);
     let sub_rect = rect(10.0, 42.0);
     let sub_job = LayoutJob::simple(
         "Your timer and subjects stay in sync with the phone app. \
@@ -358,6 +364,7 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
 
     // E-mail.
     let email_rect = rect(32.0, 46.0);
+    crate::holiday::shelf(crate::holiday::id("login.email"), email_rect); // holiday::
     let mut submit = false;
     let email_resp = put_field(
         ui,
@@ -374,6 +381,7 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
 
     // Password, with the reveal eye on the right edge.
     let pw_rect = rect(12.0, 46.0);
+    crate::holiday::shelf(crate::holiday::id("login.password"), pw_rect); // holiday::
     let pw_resp = put_field(
         ui,
         pw_rect,
@@ -430,6 +438,7 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
 
     // Primary action.
     let btn_rect = rect(38.0, 46.0);
+    crate::holiday::shelf(crate::holiday::id("login.submit"), btn_rect); // holiday::
     let btn_resp = ui.interact(btn_rect, sid("mpt.login.submit"), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(
         sid("mpt.login.submit.hover"),
@@ -463,6 +472,7 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
     // Ghost Google button, only when a client id is configured.
     if app.google_enabled {
         let g_rect = rect(10.0, 46.0);
+        crate::holiday::shelf(crate::holiday::id("login.google"), g_rect); // holiday::
         let g_resp = ui.interact(g_rect, sid("mpt.login.google"), Sense::click());
         let g_hover = ui.ctx().animate_bool_with_time(
             sid("mpt.login.google.hover"),
@@ -491,6 +501,7 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
 
     // Footer note.
     let foot_rect = rect(26.0, 40.0);
+    crate::holiday::text(crate::holiday::id("login.footer"), foot_rect); // holiday::
     let foot_job = LayoutJob::simple(
         "This is an unofficial desktop client. Use the same account \
          you already have on Yeolpumta."

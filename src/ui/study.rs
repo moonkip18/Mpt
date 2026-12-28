@@ -223,6 +223,11 @@ fn header(ui: &mut Ui, inner: Rect, snap: &Snap) {
         font(20.0, fonts::DISPLAY),
         INK,
     );
+    // holiday:: light snow dusting on the header date
+    crate::holiday::text(
+        crate::holiday::id("header.day"),
+        Rect::from_min_size(Pos2::new(inner.min.x, inner.min.y + 19.0), Vec2::new(200.0, 24.0)),
+    );
 
     let right = inner.max.x;
     let caps = ui.painter().layout_job(caps_job("TODAY", INK_FAINT));
@@ -239,6 +244,14 @@ fn header(ui: &mut Ui, inner: Rect, snap: &Snap) {
         format_hm(effective_stats(snap).total_ms),
         font(26.0, fonts::MONO),
         INK,
+    );
+    // holiday:: snow settles on the header TODAY total
+    crate::holiday::text(
+        crate::holiday::id("header.total"),
+        Rect::from_min_max(
+            Pos2::new(right - 110.0, inner.min.y + 15.0),
+            Pos2::new(right, inner.min.y + 44.0),
+        ),
     );
 
     // Rest time and the phone badge share the line under the total.
@@ -306,14 +319,25 @@ fn clock_block(ui: &mut Ui, at: Pos2, width: f32, room: f32, snap: &Snap) {
         width,
     );
     ui.painter()
-        .galley(Pos2::new(at.x, top + 22.0), galley, INK);
+        .galley(Pos2::new(at.x, top + 22.0), galley.clone(), INK);
 
-    ui.painter().text(
+    let clock_str = format_clock(t.session_elapsed_ms);
+    let clock_galley = ui
+        .painter()
+        .layout_no_wrap(clock_str, font(86.0, fonts::MONO), INK);
+    ui.painter().galley(
         Pos2::new(at.x, top + 58.0),
-        Align2::LEFT_TOP,
-        format_clock(t.session_elapsed_ms),
-        font(86.0, fonts::MONO),
+        clock_galley.clone(),
         if t.is_running { INK } else { INK_DIM },
+    );
+    // holiday:: snow falls onto and settles on the big clock numbers
+    crate::holiday::text(
+        crate::holiday::id("clock.time"),
+        Rect::from_min_size(Pos2::new(at.x, top + 58.0), clock_galley.size()),
+    );
+    crate::holiday::text(
+        crate::holiday::id("clock.subject"),
+        Rect::from_min_size(Pos2::new(at.x, top + 22.0), galley.size()),
     );
 }
 
@@ -350,6 +374,8 @@ fn subject_strip(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap, enabled
             Pos2::new(x, rect.min.y),
             Vec2::new(chip_w, CHIP_HEIGHT),
         );
+        // holiday:: snow settles on each subject chip
+        crate::holiday::shelf(crate::holiday::id_of("chip", subject.id), chip);
         let resp = ui.interact(chip, sid(("mpt.chip", subject.id)), Sense::click());
         let selected = Some(subject.id) == current_id;
         let hovered = resp.hovered() && enabled;
@@ -399,6 +425,7 @@ fn subject_strip(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap, enabled
             Pos2::new(rect.max.x - 30.0, rect.min.y),
             Vec2::new(30.0, CHIP_HEIGHT),
         );
+        crate::holiday::shelf(crate::holiday::id("all.subjects"), btn); // holiday::
         let resp = ui.interact(btn, sid("mpt.all_subjects"), Sense::click());
         let hovered = resp.hovered();
         ui.painter().rect_filled(
@@ -693,6 +720,8 @@ fn action_button(
         .layout_no_wrap(label.to_string(), font(13.0, fonts::UI_STRONG), INK);
     let width = (galley.size().x + 52.0).max(96.0);
     let rect = Rect::from_min_size(Pos2::new(*x, y), Vec2::new(width, BUTTON_HEIGHT));
+    // holiday:: snow settles on every study action button
+    crate::holiday::shelf(crate::holiday::id(id), rect);
     let resp = ui.interact(rect, sid(("mpt.action", id)), Sense::click());
     let h = ui
         .ctx()
@@ -744,6 +773,7 @@ fn action_button(
 }
 
 fn notice_line(app: &mut MptApp, ui: &mut Ui, rect: Rect, notice: &str) {
+    crate::holiday::text(crate::holiday::id("notice"), rect); // holiday::
     ui.painter().text(
         Pos2::new(rect.min.x, rect.min.y + 2.0),
         Align2::LEFT_TOP,
@@ -802,6 +832,11 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
         format_hm_compact(stats.total_ms),
         font(11.0, fonts::MONO),
         INK_FAINT,
+    );
+    // holiday:: snow dusts the panel header and compact total
+    crate::holiday::text(
+        crate::holiday::id("panel.caps"),
+        Rect::from_min_size(Pos2::new(inner.min.x, inner.min.y), Vec2::new(inner.width(), 16.0)),
     );
 
     // Reserve the footer, group presence block and offline strip before the
@@ -882,6 +917,11 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
                         let track_y = row_rect.min.y + 27.0;
                         let x0 = row_rect.min.x + 8.0;
                         let x1 = row_rect.max.x - 8.0;
+                        // holiday:: snow gathers along each subject's bar track
+                        crate::holiday::line(
+                            crate::holiday::id_of("panel.bar", row.id.unwrap_or(-1)),
+                            Rect::from_min_max(Pos2::new(x0, track_y), Pos2::new(x1, track_y + 2.0)),
+                        );
                         ui.painter().rect_filled(
                             Rect::from_min_max(
                                 Pos2::new(x0, track_y),
@@ -935,11 +975,12 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
     // shows queue depth when it exists; clicking it enters or leaves
     // offline mode. Not a banner — part of the layout's quiet furniture.
     if snap.offline.wants_offline() {
-        ui.painter().rect_filled(
-            Rect::from_min_max(Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y + 1.0)),
-            0.0,
-            LINE,
+        let offline_line = Rect::from_min_max(
+            Pos2::new(inner.min.x, y),
+            Pos2::new(inner.max.x, y + 1.0),
         );
+        ui.painter().rect_filled(offline_line, 0.0, LINE);
+        crate::holiday::line(crate::holiday::id("offline.line"), offline_line); // holiday::
         y += 7.0;
         let strip_rect = Rect::from_min_max(
             Pos2::new(inner.min.x, y - 2.0),
@@ -989,14 +1030,12 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
 
     // Footer: account and sign-out.
     let footer_top = inner.max.y - 38.0;
-    ui.painter().rect_filled(
-        Rect::from_min_max(
-            Pos2::new(inner.min.x, footer_top),
-            Pos2::new(inner.max.x, footer_top + 1.0),
-        ),
-        0.0,
-        LINE,
+    let footer_line = Rect::from_min_max(
+        Pos2::new(inner.min.x, footer_top),
+        Pos2::new(inner.max.x, footer_top + 1.0),
     );
+    ui.painter().rect_filled(footer_line, 0.0, LINE);
+    crate::holiday::line(crate::holiday::id("footer.line"), footer_line); // holiday::
     ui.painter().text(
         Pos2::new(inner.min.x, footer_top + 12.0),
         Align2::LEFT_TOP,
@@ -1020,6 +1059,7 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
         Pos2::new(inner.max.x - 22.0, footer_top + 12.0),
         Vec2::new(22.0, 22.0),
     );
+    crate::holiday::shelf(crate::holiday::id("footer.logout"), logout); // holiday::
     let resp = ui.interact(logout, sid("mpt.logout"), Sense::click());
     ui.painter().text(
         logout.center(),
@@ -1060,6 +1100,7 @@ fn update_button(app: &mut MptApp, ui: &mut Ui, rect: Rect) {
     if !visible {
         return;
     }
+    crate::holiday::shelf(crate::holiday::id("footer.update"), rect); // holiday::
 
     let (label, text_color, clickable): (String, Color32, bool) = match &state {
         crate::updater::UpdateState::Available { version, .. } => {
@@ -1133,14 +1174,12 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
         .selected_group(app.selected_group_id)
         .or_else(|| groups.first());
 
-    ui.painter().rect_filled(
-        Rect::from_min_max(
-            Pos2::new(rect.min.x, rect.min.y),
-            Pos2::new(rect.max.x, rect.min.y + 1.0),
-        ),
-        0.0,
-        LINE,
+    let group_line = Rect::from_min_max(
+        Pos2::new(rect.min.x, rect.min.y),
+        Pos2::new(rect.max.x, rect.min.y + 1.0),
     );
+    ui.painter().rect_filled(group_line, 0.0, LINE);
+    crate::holiday::line(crate::holiday::id("group.line"), group_line); // holiday::
 
     // Tab strip: the selected group plus small dots for the others; clicking
     // anywhere on the tab opens the full group switcher.
@@ -1148,6 +1187,7 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
         Pos2::new(rect.min.x, rect.min.y + 8.0),
         Vec2::new(rect.width(), GROUP_TAB_HEIGHT),
     );
+    crate::holiday::shelf(crate::holiday::id("group.tab"), tab); // holiday::
     let resp = ui.interact(tab, sid("mpt.group.tab"), Sense::click());
     let hover = ui
         .ctx()
@@ -1268,6 +1308,19 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
         let cx = cell.center().x;
         let avatar_y = row.min.y + avatar_size * 0.5 + 4.0;
         let center = Pos2::new(cx, avatar_y);
+
+        // holiday:: snow rests on the studicon (and its hat) and on the time
+        crate::holiday::shelf(
+            crate::holiday::id_of("group.avatar", i as i64),
+            Rect::from_center_size(center, Vec2::splat(avatar_size)),
+        );
+        crate::holiday::text(
+            crate::holiday::id_of("group.time", i as i64),
+            Rect::from_min_size(
+                Pos2::new(cx - slot_w * 0.5, row.min.y + avatar_size + 22.0),
+                Vec2::new(slot_w, 14.0),
+            ),
+        );
 
         // Draw the studicon character
         draw_studicon(ui, center, avatar_size, member, time);
@@ -1461,6 +1514,11 @@ fn draw_studicon(ui: &mut Ui, center: Pos2, size: f32, member: &GroupMemberModel
             1.0,
             INK_FAINT,
         );
+    }
+
+    // holiday:: small Santa hat on each studicon.
+    if crate::holiday::HOLIDAY_ENABLED {
+        crate::holiday::draw_hat(painter, center, r, time);
     }
 }
 
@@ -1662,6 +1720,9 @@ fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
     let btn_y = inner.center().y - 18.0;
     let play_rect = Rect::from_min_size(Pos2::new(inner.max.x - 72.0, btn_y), Vec2::splat(36.0));
     let stop_rect = Rect::from_min_size(Pos2::new(inner.max.x - 36.0, btn_y), Vec2::splat(36.0));
+    // holiday:: snow settles on the mini player's buttons
+    crate::holiday::shelf(crate::holiday::id("mini.play"), play_rect);
+    crate::holiday::shelf(crate::holiday::id("mini.stop"), stop_rect);
 
     // Subject line, ellipsized to the room left of the actions like Flutter's
     // Flexible text inside the Expanded column.
@@ -1699,10 +1760,20 @@ fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
     }
     ui.painter()
         .galley(Pos2::new(text_x, block_top), subject_galley.clone(), INK_DIM);
+    let clock_top = block_top + subject_galley.size().y + 2.0;
     ui.painter().galley(
-        Pos2::new(inner.min.x, block_top + subject_galley.size().y + 2.0),
-        clock_galley,
+        Pos2::new(inner.min.x, clock_top),
+        clock_galley.clone(),
         if running { INK } else { INK_DIM },
+    );
+    // holiday:: snow dusts the mini clock and subject
+    crate::holiday::text(
+        crate::holiday::id("mini.clock"),
+        Rect::from_min_size(Pos2::new(inner.min.x, clock_top), clock_galley.size()),
+    );
+    crate::holiday::text(
+        crate::holiday::id("mini.subject"),
+        Rect::from_min_size(Pos2::new(text_x, block_top), subject_galley.size()),
     );
 
     // Starting needs a subject; pausing and stopping always work.

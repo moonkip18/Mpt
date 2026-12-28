@@ -25,6 +25,8 @@ struct Mote {
 pub struct Background {
     motes: Vec<Mote>,
     last_time: f64,
+    /// holiday:: snow — shares this backdrop's world, coordinates and lighting.
+    snow: Option<crate::holiday::Snow>,
 }
 
 impl Background {
@@ -52,11 +54,19 @@ impl Background {
             })
             .collect();
 
-        Self { motes, last_time: 0.0 }
+        Self {
+            motes,
+            last_time: 0.0,
+            snow: crate::holiday::HOLIDAY_ENABLED.then(crate::holiday::Snow::new),
+        }
     }
 
-    fn advance(&mut self, dt: f32) {
+    fn advance(&mut self, dt: f32, rect: egui::Rect) {
         let dt = dt.clamp(0.0, 0.1);
+        if let Some(snow) = &mut self.snow {
+            // holiday:: advance the snow field + surface accumulation
+            snow.advance(dt, rect);
+        }
         for m in &mut self.motes {
             m.x += m.vx * dt;
             m.y += m.vy * dt;
@@ -84,7 +94,7 @@ impl Background {
         let time = ui.input(|i| i.time);
         let dt = (time - self.last_time) as f32;
         self.last_time = time;
-        self.advance(dt);
+        self.advance(dt, rect);
 
         let painter = ui.painter();
         let dim = if settled { 0.42 } else { 1.0 };
@@ -146,6 +156,13 @@ impl Background {
             );
         }
 
+        // holiday:: far/mid snow falls in this same world, before the screen
+        // content and before the vignette, so it shares the backdrop's depth.
+        if let Some(snow) = &self.snow {
+            snow.paint_backdrop(painter, rect, dim);
+            ui.ctx().request_repaint_after(crate::holiday::REPAINT_INTERVAL);
+        }
+
         // Vignette: darken the outer band in thin strips (cheap, no shader).
         let strips = 14;
         let band = Vec2::new(rect.width() * 0.16, rect.height() * 0.16);
@@ -187,5 +204,19 @@ impl Background {
                 shade,
             );
         }
+    }
+
+    /// holiday:: called after the UI has drawn and registered its snow-catching
+    /// surfaces. Ingests those surfaces, then paints settled snow and near
+    /// flakes on top of the numbers, buttons, hairlines and edges they hit.
+    pub fn paint_snow_foreground(&mut self, ui: &mut Ui, settled: bool) {
+        let Some(snow) = &mut self.snow else {
+            return;
+        };
+        snow.ingest();
+        let rect = ui.max_rect();
+        let dim = if settled { 0.42 } else { 1.0 };
+        snow.paint_settled(ui.painter(), rect, dim);
+        ui.ctx().request_repaint_after(crate::holiday::REPAINT_INTERVAL);
     }
 }
