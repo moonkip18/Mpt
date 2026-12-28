@@ -49,6 +49,16 @@ pub trait TimerApi: Send + Sync {
     fn fetch_daily_log_dl(&self, date: Option<DateTime<Local>>)
         -> Result<Option<Value>, String>;
 
+    /// Same as `fetch_daily_log_dl`, honouring the configured day-reset hour
+    /// when formatting the `?date=` query.
+    fn fetch_daily_log_dl_with_reset(
+        &self,
+        date: Option<DateTime<Local>>,
+        _reset_hour: u32,
+    ) -> Result<Option<Value>, String> {
+        self.fetch_daily_log_dl(date)
+    }
+
     /// True when a session with this subject and start instant is already stored
     /// server-side (offline-queue duplicate guard; 3-minute tolerance).
     fn has_recorded_session(
@@ -57,6 +67,13 @@ pub trait TimerApi: Send + Sync {
         start_at: DateTime<Local>,
         tolerance: Duration,
     ) -> bool;
+
+    /// Cheap authenticated health check used by the offline worker to decide
+    /// whether the network (and YPT) is reachable again. Must return `false`
+    /// on transport or HTTP failure, never swallow errors as `Ok(None)`.
+    fn ping(&self) -> bool {
+        self.fetch_daily_log_dl(None).is_ok_and(|v| v.is_some())
+    }
 }
 
 pub struct TimerRepository {
@@ -74,7 +91,7 @@ impl TimerRepository {
     where
         F: FnOnce(&ApiClient) -> Result<T, ApiError>,
     {
-        let client = self.api.lock().unwrap();
+        let client = self.api.lock().unwrap_or_else(|e| e.into_inner());
         f(&client)
     }
 
@@ -136,7 +153,11 @@ impl TimerRepository {
     /// so an empty dated answer is retried without `date` and the server's own
     /// "today" wins if it has sessions.
     pub fn fetch_daily_log(&self, date: DateTime<Local>) -> Option<Value> {
-        let date_str = get_study_date_string(date, DEFAULT_RESET_HOUR);
+        self.fetch_daily_log_at(date, DEFAULT_RESET_HOUR)
+    }
+
+    fn fetch_daily_log_at(&self, date: DateTime<Local>, reset_hour: u32) -> Option<Value> {
+        let date_str = get_study_date_string(date, reset_hour);
         let dated = self.fetch_day(Some(&date_str));
         if Self::has_any_sessions(dated.as_ref()) {
             return dated;
@@ -258,8 +279,16 @@ impl TimerApi for TimerRepository {
         &self,
         date: Option<DateTime<Local>>,
     ) -> Result<Option<Value>, String> {
+        self.fetch_daily_log_dl_with_reset(date, DEFAULT_RESET_HOUR)
+    }
+
+    fn fetch_daily_log_dl_with_reset(
+        &self,
+        date: Option<DateTime<Local>>,
+        reset_hour: u32,
+    ) -> Result<Option<Value>, String> {
         let now = date.unwrap_or_else(Local::now);
-        let log = self.fetch_daily_log(now);
+        let log = self.fetch_daily_log_at(now, reset_hour);
         let Some(log) = log else { return Ok(None); };
         let mut dl = match log.get("dl") {
             Some(Value::Object(map)) => Value::Object(map.clone()),
@@ -313,5 +342,16 @@ impl TimerApi for TimerRepository {
             }
         }
         false
+    }
+
+    fn ping(&self) -> bool {
+        // A real authenticated round-trip: transport failure or a rejected
+        // session (401 / s:false) means we are not back online yet. `fetch_day`
+        // swallows errors into Option and cannot distinguish "offline" from
+        // "empty day", so it must not be used as a health check.
+        match self.with_client(|c| c.get("/logs/day", None, None)) {
+            Ok(resp) => resp.data.get("s").and_then(Value::as_bool).unwrap_or(false),
+            Err(_) => false,
+        }
     }
 }

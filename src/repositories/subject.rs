@@ -47,7 +47,7 @@ impl SubjectRepository {
     where
         F: FnOnce(&ApiClient) -> Result<T, ApiError>,
     {
-        let client = self.api.lock().unwrap();
+        let client = self.api.lock().unwrap_or_else(|e| e.into_inner());
         f(&client)
     }
 
@@ -69,20 +69,20 @@ impl SubjectRepository {
             return;
         }
         let json_list: Vec<Value> = subjects.iter().map(|s| s.to_json()).collect();
-        let mut store = store.lock().unwrap();
+        let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
         store.prefs_set_string("cached_subjects_data", &serde_json::to_string(&json_list).unwrap_or_default());
         store.flush();
     }
 
     pub fn cache_subjects(&self, subjects: &[SubjectModel]) {
         let json_list: Vec<Value> = subjects.iter().map(|s| s.to_json()).collect();
-        let mut store = self.store.lock().unwrap();
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         store.prefs_set_string("cached_subjects_data", &serde_json::to_string(&json_list).unwrap_or_default());
         store.flush();
     }
 
     pub fn get_cached_subjects(&self) -> Vec<SubjectModel> {
-        let store = self.store.lock().unwrap();
+        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let Some(raw) = store.prefs_get_string("cached_subjects_data") else { return vec![]; };
         if raw.is_empty() {
             return vec![];

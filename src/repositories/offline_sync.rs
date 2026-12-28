@@ -5,10 +5,11 @@ use serde_json::Value;
 
 use crate::localization::tr_msg;
 use crate::models::OfflineSessionModel;
+use crate::offline_sync::OfflineCmd;
 use crate::repositories::timer::TimerApi;
 use crate::store::Store;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const STORAGE_KEY: &str = "desky_offline_study_sessions";
 
@@ -26,11 +27,19 @@ pub struct SyncResult {
 pub struct OfflineSyncRepository {
     timer_repository: Arc<dyn TimerApi>,
     store: Arc<Mutex<Store>>,
+    /// Attached by the app so an enqueue from the timer thread also refreshes
+    /// the offline worker's shared queue state (which drives `wants_offline`,
+    /// auto-replay and offline stats).
+    notifier: OnceLock<std::sync::mpsc::Sender<OfflineCmd>>,
 }
 
 impl OfflineSyncRepository {
     pub fn new(timer_repository: Arc<dyn TimerApi>, store: Arc<Mutex<Store>>) -> Self {
-        Self { timer_repository, store }
+        Self { timer_repository, store, notifier: OnceLock::new() }
+    }
+
+    pub fn attach_notifier(&self, tx: std::sync::mpsc::Sender<OfflineCmd>) {
+        let _ = self.notifier.set(tx);
     }
 
     pub fn get_pending_sessions(&self) -> Vec<OfflineSessionModel> {
@@ -77,6 +86,13 @@ impl OfflineSyncRepository {
         let mut current = read_sessions(&store);
         current.push(new_session);
         write_sessions(&mut store, &current);
+        drop(store);
+        // Tell the offline worker to reload the queue into shared state so a
+        // stop that failed on the network immediately flips `wants_offline`
+        // and starts the automatic replay/probe cycle.
+        if let Some(tx) = self.notifier.get() {
+            let _ = tx.send(OfflineCmd::LoadPending);
+        }
     }
 
     pub fn remove_session(&self, id: &str) {
@@ -200,9 +216,7 @@ impl OfflineSyncRepository {
     /// Cheap authenticated probe used to end offline mode automatically:
     /// success means the internet (and YPT) is reachable again.
     pub fn ping(&self) -> bool {
-        self.timer_repository
-            .fetch_daily_log_dl(None)
-            .is_ok()
+        self.timer_repository.ping()
     }
 }
 

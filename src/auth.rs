@@ -3,6 +3,7 @@
 //! Runs on a worker thread so network work never blocks the egui frame; the UI
 //! sends `AuthCmd` and repaints when a response arrives.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -55,6 +56,9 @@ struct AuthController {
     tx: Sender<AuthCmd>,
     on_signed_in: Box<dyn Fn() + Send + Sync>,
     pending_google: Option<PendingGoogleUser>,
+    /// Shared with an in-flight Google OAuth loopback wait so `CancelGoogle`
+    /// can abort it instead of waiting for the 180 s timeout.
+    google_cancel: Arc<AtomicBool>,
 }
 
 impl AuthController {
@@ -64,7 +68,14 @@ impl AuthController {
         tx: Sender<AuthCmd>,
         on_signed_in: Box<dyn Fn() + Send + Sync>,
     ) -> Self {
-        Self { shared, repo, tx, on_signed_in, pending_google: None }
+        Self {
+            shared,
+            repo,
+            tx,
+            on_signed_in,
+            pending_google: None,
+            google_cancel: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     fn run(&mut self, rx: Receiver<AuthCmd>) {
@@ -80,7 +91,8 @@ impl AuthController {
                 AuthCmd::SignInJwt(token) => self.sign_in_jwt(&token),
                 AuthCmd::SignInGoogle => self.sign_in_google(),
                 AuthCmd::CancelGoogle => {
-                    let mut guard = self.shared.lock().unwrap();
+                    self.google_cancel.store(true, Ordering::SeqCst);
+                    let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                     guard.auth.is_loading = false;
                 }
                 AuthCmd::SignUpGoogle { nickname, category_id, country_id } => {
@@ -96,7 +108,7 @@ impl AuthController {
     // ---------------------------------------------------------------- helpers
 
     fn set_loading(&self, loading: bool) {
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.auth.is_loading = loading;
         if loading {
             guard.auth.error_message = None;
@@ -104,14 +116,14 @@ impl AuthController {
     }
 
     fn set_error(&self, message: String) {
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.auth.is_loading = false;
         guard.auth.error_message = Some(message);
     }
 
     fn set_user(&self, user: crate::models::UserModel) {
         {
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.auth.user = Some(user);
             guard.auth.is_loading = false;
             guard.auth.error_message = None;
@@ -196,7 +208,7 @@ impl AuthController {
     fn check_status(&self) {
         self.set_loading(true);
         let user = self.repo.try_restore_session();
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.auth.is_loading = false;
         guard.auth.user = user;
         if guard.auth.user.is_some() {
@@ -251,7 +263,9 @@ impl AuthController {
 
     fn sign_in_google(&mut self) {
         self.set_loading(true);
+        self.google_cancel.store(false, Ordering::SeqCst);
         let mut google = crate::oauth::GoogleOAuthService::new();
+        google.desktop.set_cancel_handle(self.google_cancel.clone());
         if !google.is_configured() {
             self.set_error(tr_msg(
                 "oauth_google_missing_client_id",
@@ -285,7 +299,7 @@ impl AuthController {
                 email: info.email.clone(),
                 name: info.name.clone(),
             });
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.auth.is_loading = false;
             return;
         }
@@ -305,7 +319,7 @@ impl AuthController {
                     email: req.email,
                     name: req.name,
                 });
-                let mut guard = self.shared.lock().unwrap();
+                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.auth.is_loading = false;
             }
             Err(AuthFlowError::Shown(e)) => self.set_error(self.format_error(&e)),
@@ -342,7 +356,7 @@ impl AuthController {
 
     fn logout(&self) {
         self.repo.logout();
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.auth.user = None;
         guard.auth.is_loading = false;
         guard.auth.error_message = None;
@@ -354,13 +368,14 @@ impl AuthController {
         // inheriting this account's "booted" flag.
         guard.timer_booted = false;
         guard.groups = crate::state::GroupsState::default();
+        guard.offline = crate::state::OfflineSyncState::default();
         drop(guard);
         let _ = self.tx.send(AuthCmd::CheckStatus);
     }
 
     fn update_nickname(&self, new_nickname: &str) {
         if self.repo.change_nickname(new_nickname) {
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(user) = guard.auth.user.as_mut() {
                 user.name = new_nickname.to_string();
             }
@@ -369,7 +384,7 @@ impl AuthController {
 
     fn update_status_message(&self, new_status: &str) {
         if self.repo.change_status_message(new_status) {
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(user) = guard.auth.user.as_mut() {
                 user.status_message = new_status.to_string();
             }

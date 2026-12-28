@@ -86,17 +86,17 @@ impl AuthRepository {
         }
     }
 
-    /// Shared handle to the API client, for sibling repositories that need
-    /// the same authenticated transport.
-    pub fn new_api(api: &Arc<Mutex<ApiClient>>) -> Self {
-        Self { api: api.clone(), store: Arc::new(Mutex::new(Store::load())) }
+    /// Shared handle to the API client and store, for sibling repositories
+    /// that need the same authenticated transport without reloading the store.
+    pub fn new_api(api: &Arc<Mutex<ApiClient>>, store: &Arc<Mutex<Store>>) -> Self {
+        Self { api: api.clone(), store: store.clone() }
     }
 
     fn with_client<F, T>(&self, f: F) -> Result<T, ApiError>
     where
         F: FnOnce(&ApiClient) -> Result<T, ApiError>,
     {
-        let client = self.api.lock().unwrap();
+        let client = self.api.lock().unwrap_or_else(|e| e.into_inner());
         f(&client)
     }
 
@@ -161,7 +161,8 @@ impl AuthRepository {
     }
 
     /// POST /user/v2/splash-login — the account's profile payload, when healthy.
-    pub fn splash_login(
+    /// Read-only: a transient failure or rejection never mutates local storage.
+    pub fn fetch_splash(
         &self,
         language: &str,
         timezone: &str,
@@ -181,11 +182,23 @@ impl AuthRepository {
         if resp.data.get("s").and_then(Value::as_bool).unwrap_or(false) {
             Some(resp.data)
         } else {
-            // The server explicitly rejected the session: drop the stored
-            // token so the app stops retrying with a dead one forever.
-            self.delete_token();
             None
         }
+    }
+
+    /// Splash login during an auth flow: an explicit server rejection means
+    /// the stored token is dead, so drop it and stop retrying with it.
+    pub fn splash_login(
+        &self,
+        language: &str,
+        timezone: &str,
+        version: i64,
+    ) -> Option<Value> {
+        let result = self.fetch_splash(language, timezone, version);
+        if result.is_none() {
+            self.delete_token();
+        }
+        result
     }
 
     /// POST /user/sign-in-jwt with e-mail + password.
@@ -707,7 +720,7 @@ impl AuthRepository {
         body: &Value,
         timeout: std::time::Duration,
     ) -> Result<ApiResponse, ApiError> {
-        let client = self.api.lock().unwrap();
+        let client = self.api.lock().unwrap_or_else(|e| e.into_inner());
         client.post_with_timeout(path, body, None, false, timeout)
     }
 

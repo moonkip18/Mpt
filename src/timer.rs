@@ -101,7 +101,7 @@ impl TimerController {
     }
 
     fn with_state<F: FnOnce(&mut TimerState)>(&self, f: F) {
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard.timer);
     }
 
@@ -118,7 +118,7 @@ impl TimerController {
             self.probe_remote_activity();
         }
         self.booted = true;
-        self.shared.lock().unwrap().timer_booted = true;
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer_booted = true;
     }
 
     fn run(&mut self, rx: Receiver<TimerCmd>) {
@@ -136,11 +136,11 @@ impl TimerController {
             let now = Instant::now();
             // Server truth is polled, never inferred from clock drift.
             if now >= next_stats {
-                let running = self.shared.lock().unwrap().timer.is_running;
+                let running = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.is_running;
                 if !running && self.booted {
                     self.refresh_stats();
                 }
-                let interval = if self.shared.lock().unwrap().timer.remote_active {
+                let interval = if self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.remote_active {
                     StdDuration::from_secs(20)
                 } else {
                     StdDuration::from_secs(30)
@@ -154,7 +154,7 @@ impl TimerController {
             // Is the phone still studying? Clear the badge first so a session
             // that ended does not leave it on screen forever.
             if now >= next_remote {
-                let running = self.shared.lock().unwrap().timer.is_running;
+                let running = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.is_running;
                 if !running {
                     self.with_state(|s| s.remote_active = false);
                     self.probe_remote_activity();
@@ -168,7 +168,7 @@ impl TimerController {
     /// counters so the shared state the UI reads always matches the clock.
     fn tick(&self) {
         let now = self.now();
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = &mut guard.timer;
         if t.is_resting {
             if let Some(rest_start) = t.rest_start_at {
@@ -221,7 +221,7 @@ impl TimerController {
         // A subject must exist on YPT (the phone reads the same list), so
         // creation is skipped entirely while offline — there is no honest
         // local fallback for it.
-        if self.shared.lock().unwrap().offline.wants_offline() {
+        if self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline() {
             self.with_state(|t| {
                 t.notice = Some("Subjects need the internet. Turn off offline mode, then add it.".into())
             });
@@ -258,7 +258,7 @@ impl TimerController {
         }
         let mut subjects = result.subjects;
         subjects.sort_by_key(|s| s.order);
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let current = guard.timer.current_subject.clone();
         let selected = Self::resolve_subject(current, &subjects);
         guard.timer.subjects = subjects;
@@ -285,7 +285,7 @@ impl TimerController {
     }
 
     fn select_subject(&self, id: i64) {
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if guard.timer.is_running || guard.timer.is_resting {
             return;
         }
@@ -298,15 +298,18 @@ impl TimerController {
 
     fn refresh_stats(&self) -> bool {
         // Offline mode keeps local numbers; nothing to poll for.
-        if self.shared.lock().unwrap().offline.wants_offline() {
+        if self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline() {
             return false;
         }
         let date = self.study_date();
-        let dl = match self.deps.timer.fetch_daily_log_dl(None) {
+        let dl = match self.deps.timer.fetch_daily_log_dl_with_reset(
+            None,
+            self.settings.day_reset_hour as u32,
+        ) {
             Ok(dl) => dl,
             Err(_) => return false, // Keep the previous numbers instead of flashing zeros.
         };
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let known = guard.timer.subjects.clone();
         guard.timer.stats = DailyStats::from_daily_log(
             dl.as_ref(),
@@ -320,7 +323,7 @@ impl TimerController {
     /// Detects an open session started on another device so the UI can say so.
     /// Read-only on purpose: mirroring a remote session would double count.
     fn probe_remote_activity(&self) {
-        if self.shared.lock().unwrap().offline.wants_offline() {
+        if self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline() {
             return;
         }
         let Ok(Some(dl)) = self.deps.timer.fetch_daily_log_dl(None) else { return; };
@@ -336,7 +339,7 @@ impl TimerController {
         let end = start + chrono::Duration::milliseconds(ms);
         let still_open = (self.now() - end).num_seconds().abs() < 45;
         if still_open {
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.timer.remote_active = true;
         }
     }
@@ -344,7 +347,7 @@ impl TimerController {
     fn check_day_rollover(&self) {
         let current = self.study_date();
         {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if guard.timer.last_study_date.is_empty() || guard.timer.last_study_date == current {
                 return;
             }
@@ -352,7 +355,7 @@ impl TimerController {
         // Fetch the new day's totals first; only fall back to an empty day when
         // the request fails (instead of blanking the panel before the fetch).
         if !self.refresh_stats() {
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.timer.last_study_date = current.clone();
             guard.timer.stats = DailyStats::empty(&current);
         }
@@ -376,7 +379,7 @@ impl TimerController {
             return false;
         }
         let subject = {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             Self::find_subject(&guard.timer.subjects, snapshot.subject_id, &snapshot.subject_title)
                 .or_else(|| guard.timer.current_subject.clone())
         };
@@ -400,7 +403,7 @@ impl TimerController {
             }
         }
 
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = &mut guard.timer;
         t.is_running = !snapshot.is_resting;
         t.is_resting = snapshot.is_resting;
@@ -429,7 +432,7 @@ impl TimerController {
     }
 
     fn save_snapshot(&self) {
-        let guard = self.shared.lock().unwrap();
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = &guard.timer;
         let Some(subject) = t.current_subject.as_ref() else { return; };
         if !t.has_session() {
@@ -463,7 +466,7 @@ impl TimerController {
 
     fn start(&mut self) {
         {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if guard.timer.is_running || guard.timer.busy {
                 return;
             }
@@ -472,7 +475,7 @@ impl TimerController {
             }
         }
         let now = self.now();
-        let was_resting = self.shared.lock().unwrap().timer.is_resting;
+        let was_resting = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.is_resting;
 
         if was_resting {
             self.post_rest(now);
@@ -484,7 +487,7 @@ impl TimerController {
         });
 
         let (subject_title, subject_id) = {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let subject = guard.timer.current_subject.clone().unwrap();
             (subject.title, subject.id)
         };
@@ -493,7 +496,7 @@ impl TimerController {
         // starts locally and the stop is queued with its real times. Otherwise
         // mirrors `.timeout(8s, onTimeout: (ok:false, message:null))`: a
         // timeout yields no notice, an explicit refusal surfaces the message.
-        let offline = self.shared.lock().unwrap().offline.wants_offline();
+        let offline = self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline();
         let failure: Option<String> = if offline {
             None
         } else {
@@ -507,7 +510,7 @@ impl TimerController {
             }
         };
 
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = &mut guard.timer;
         let session_elapsed = t.session_elapsed_ms;
         t.accumulated_rest_ms = 0;
@@ -534,7 +537,7 @@ impl TimerController {
 
     fn pause(&mut self) {
         {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if !guard.timer.is_running || guard.timer.busy {
                 return;
             }
@@ -543,7 +546,7 @@ impl TimerController {
         self.sync_segment();
         let now = self.now();
 
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = &mut guard.timer;
         let elapsed_now = Self::computed_elapsed(t, now);
         t.accumulated_rest_ms = 0;
@@ -561,14 +564,14 @@ impl TimerController {
 
     fn stop(&mut self) {
         {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if guard.timer.busy {
                 return;
             }
         }
         self.with_state(|s| s.busy = true);
         let (running, resting) = {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (guard.timer.is_running, guard.timer.is_resting)
         };
         if running {
@@ -577,7 +580,7 @@ impl TimerController {
             self.post_rest(self.now());
         }
 
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = &mut guard.timer;
         t.accumulated_rest_ms = 0;
         t.busy = false;
@@ -617,7 +620,7 @@ impl TimerController {
         }
         let now = self.now();
         let (start, elapsed, segment_ms, subject) = {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let t = &guard.timer;
             let start = match t.segment_start_at {
                 Some(s) => s,
@@ -638,7 +641,7 @@ impl TimerController {
         // Offline mode: nothing leaves the device. The stop goes into the
         // queue with its real timestamps; the replay sends it (and any older
         // queued days) once the internet is back.
-        if self.shared.lock().unwrap().offline.wants_offline() {
+        if self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline() {
             let stop_at = start + chrono::Duration::milliseconds(segment_ms);
             self.deps.offline.enqueue_session(
                 subject.id,
@@ -647,7 +650,7 @@ impl TimerController {
                 stop_at,
                 segment_ms,
             );
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.timer.last_synced_ms = elapsed;
             return;
         }
@@ -665,11 +668,11 @@ impl TimerController {
 
         match outcome {
             Ok(Some(res)) => {
-                let mut guard = self.shared.lock().unwrap();
+                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.timer.last_synced_ms = elapsed;
                 let known = guard.timer.subjects.clone();
-                let date = guard.timer.stats.date.clone();
-                guard.timer.stats = Self::stats_from_response(&res, subject, segment_ms, date, &known);
+                let base = guard.timer.stats.clone();
+                guard.timer.stats = Self::stats_from_response(&base, &res, subject, segment_ms, &known);
             }
             _ => {
                 // Network failure or rejection: queue it (server copy wins on replay).
@@ -680,32 +683,32 @@ impl TimerController {
                     stop_at,
                     segment_ms,
                 );
-                self.shared.lock().unwrap().timer.last_synced_ms = elapsed;
+                self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.last_synced_ms = elapsed;
                 self.with_state(|s| s.notice = Some(OFFLINE_NOTICE.to_string()));
             }
         }
     }
 
     fn stats_from_response(
+        base: &DailyStats,
         res: &Value,
         subject: SubjectModel,
         segment_ms: i64,
-        date: String,
         known: &[SubjectModel],
     ) -> DailyStats {
         if let Some(dl) = res.get("dl") {
             if dl.is_object() {
-                return DailyStats::from_daily_log(Some(dl), &date, known);
+                return DailyStats::from_daily_log(Some(dl), &base.date, known);
             }
         }
-        // No totals in the response: keep local truth and bump the row.
-        let base = DailyStats::empty(&date);
+        // No totals in the response: keep the existing day's numbers and bump
+        // the current subject's row, rather than wiping every other subject.
         base.with_live_delta(Some(subject.id), Some(&subject.title), segment_ms)
     }
 
     fn post_rest(&self, until: DateTime<Local>) {
         let start = {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             match guard.timer.rest_start_at {
                 Some(s) => s,
                 None => return,

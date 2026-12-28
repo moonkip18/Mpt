@@ -40,11 +40,11 @@ impl Store {
 
     pub fn flush(&mut self) {
         if self.prefs_dirty {
-            let _ = fs::write(&self.prefs_path, serde_json::to_string_pretty(&self.prefs).unwrap_or_default());
+            write_atomic(&self.prefs_path, &self.prefs);
             self.prefs_dirty = false;
         }
         if self.secure_dirty {
-            let _ = fs::write(&self.secure_path, serde_json::to_string_pretty(&self.secure).unwrap_or_default());
+            write_atomic(&self.secure_path, &self.secure);
             self.secure_dirty = false;
         }
     }
@@ -123,6 +123,17 @@ impl Store {
             prefs_dirty: false,
             secure_dirty: false,
         }
+    }
+}
+
+/// Write JSON via a sibling temp file + rename so a crash mid-write never
+/// leaves a truncated `prefs.json` / `secure.json` that resets the app state.
+fn write_atomic(path: &std::path::Path, data: &Map<String, Value>) {
+    let serialized = serde_json::to_string_pretty(data).unwrap_or_default();
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = fs::write(&tmp, serialized).and_then(|_| fs::rename(&tmp, path)) {
+        eprintln!("store: could not persist {}: {e}", path.display());
+        let _ = fs::remove_file(&tmp);
     }
 }
 

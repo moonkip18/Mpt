@@ -36,8 +36,8 @@ pub const USER_AGENT: &str = "Dart/3.11 (dart:io)";
 pub const JWT_PREFIX: &str = "JWT ";
 pub const DEFAULT_COUNTRY_ID: i32 = 23;
 pub const DEFAULT_VERSION: i64 = 810041;
-pub const DEFAULT_LANGUAGE: &str = "pt";
-pub const DEFAULT_TIMEZONE: &str = "America/Sao_Paulo";
+pub const DEFAULT_LANGUAGE: &str = "en";
+pub const DEFAULT_TIMEZONE: &str = "Asia/Tehran";
 pub const DEFAULT_DEVICE_MODEL: &str = "Desktop";
 
 pub fn default_device_type() -> &'static str {

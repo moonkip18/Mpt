@@ -88,11 +88,26 @@ impl OAuthPkce {
 pub struct OAuthDesktopService {
     pub active_port: Option<u16>,
     pub auth_url: String,
+    /// Shared with the auth worker so a cancel request ends the loopback wait
+    /// promptly instead of blocking the worker for the entire timeout.
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl OAuthDesktopService {
     pub fn new() -> Self {
-        Self { active_port: None, auth_url: String::new() }
+        Self {
+            active_port: None,
+            auth_url: String::new(),
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub fn cancel_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.cancelled.clone()
+    }
+
+    pub fn set_cancel_handle(&mut self, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.cancelled = cancelled;
     }
 
     /// Starts a one-shot listener on 127.0.0.1:0 and blocks until the browser
@@ -128,9 +143,16 @@ impl OAuthDesktopService {
                 is_cancelled: false,
             })?;
 
-        // Non-blocking accept, polled so the deadline still fires with no traffic.
+        // Non-blocking accept, polled so the deadline or a cancel still fires
+        // with no traffic.
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(OAuthException {
+                    message: "Sign-in cancelled.".into(),
+                    is_cancelled: true,
+                });
+            }
             if std::time::Instant::now() >= deadline {
                 return Err(OAuthException {
                     message: "Sign-in timed out. Please try again.".into(),
@@ -185,14 +207,14 @@ impl OAuthDesktopService {
                 if params.get("state").map(String::as_str) != Some(expected) {
                     // Wrong state: keep listening rather than accepting a spoof.
                     let mut stream2 = stream.try_clone().unwrap_or(stream);
-                    let _ = stream2.write_all(error_page().as_bytes());
+                    let _ = stream2.write_all(http_response(&error_page()).as_bytes());
                     continue;
                 }
             }
 
             let page = if success { success_page() } else { error_page() };
             let mut writer = stream;
-            let _ = writer.write_all(page.as_bytes());
+            let _ = writer.write_all(http_response(&page).as_bytes());
 
             if success {
                 return Ok(params);
@@ -234,6 +256,15 @@ fn urlencoding_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Wrap the callback HTML in a valid HTTP/1.1 response; browsers treat a bare
+/// body without a status line as malformed (HTTP/0.9 fallback).
+fn http_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 fn success_page() -> String {
@@ -287,7 +318,6 @@ pub struct GoogleOAuthService {
     pub client_id: String,
     pub client_secret: Option<String>,
     pub desktop: OAuthDesktopService,
-    cancellable: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl GoogleOAuthService {
@@ -299,7 +329,6 @@ impl GoogleOAuthService {
             client_id,
             client_secret: if secret.is_empty() { None } else { Some(secret) },
             desktop: OAuthDesktopService::new(),
-            cancellable: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -308,10 +337,9 @@ impl GoogleOAuthService {
     }
 
     pub fn cancel(&self) {
-        self.cancellable
+        self.desktop
+            .cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        // The blocking accept loop checks the deadline; closing early is
-        // approximated by a very short timeout on the next run.
     }
 
     pub fn authenticate(

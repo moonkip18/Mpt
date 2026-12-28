@@ -24,6 +24,9 @@ pub enum OfflineCmd {
     /// Periodic: while offline, try the API and auto-exit the mode when the
     /// net is back, then replay the queue (previous days included).
     Probe,
+    /// Signed out: clear the queue and offline state so the next account never
+    /// inherits sessions from the previous one.
+    Reset,
     Shutdown,
 }
 
@@ -66,7 +69,18 @@ impl OfflineController {
                     self.repo.flush_pending();
                     break;
                 }
-                Ok(OfflineCmd::LoadPending) => self.load_pending(),
+                Ok(OfflineCmd::LoadPending) => {
+                    self.load_pending();
+                    // A queue that just appeared from a failed stop needs to be
+                    // replayed even if no one re-enters the study screen.
+                    let should_sync = {
+                        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.offline.has_pending() && !guard.offline.offline_mode
+                    };
+                    if should_sync {
+                        self.sync_now();
+                    }
+                }
                 Ok(OfflineCmd::Enqueue { subject_id, subject_title, start_at, stop_at, study_ms }) => {
                     let start = chrono::DateTime::from_timestamp_millis(start_at)
                         .map(|d| d.with_timezone(&chrono::Local))
@@ -80,12 +94,13 @@ impl OfflineController {
                 Ok(OfflineCmd::SyncNow) => self.sync_now(),
                 Ok(OfflineCmd::SetOffline(on)) => self.set_offline(on),
                 Ok(OfflineCmd::Probe) => self.probe(),
+                Ok(OfflineCmd::Reset) => self.reset(),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
             // A pending queue alone (a stop queued when the connection dropped)
             // must also be probed, not just an explicit offline-mode toggle.
-            let wants_offline = self.shared.lock().unwrap().offline.wants_offline();
+            let wants_offline = self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline();
             if wants_offline && Instant::now() >= next_probe {
                 self.probe();
                 next_probe = Instant::now() + PROBE_INTERVAL;
@@ -93,9 +108,15 @@ impl OfflineController {
         }
     }
 
+    fn reset(&self) {
+        self.repo.clear_queue();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.offline = crate::state::OfflineSyncState::default();
+    }
+
     fn set_offline(&self, on: bool) {
         {
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.offline.offline_mode = on;
             if on {
                 guard.offline.last_sync_message = None;
@@ -115,7 +136,7 @@ impl OfflineController {
     }
 
     fn with_timer_state<F: FnOnce(&mut crate::state::TimerState)>(&self, f: F) {
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard.timer);
     }
 
@@ -125,13 +146,13 @@ impl OfflineController {
         if !self.repo.ping() {
             return;
         }
-        let was_user_mode = self.shared.lock().unwrap().offline.offline_mode;
+        let was_user_mode = self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.offline_mode;
         if was_user_mode {
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.offline.offline_mode = false;
         }
         self.load_pending();
-        if self.shared.lock().unwrap().offline.has_pending() {
+        if self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.has_pending() {
             self.sync_if_retries_left();
         }
     }
@@ -140,7 +161,7 @@ impl OfflineController {
     /// failed `MAX_RETRY_COUNT` times, stop hammering the server on every
     /// probe. `sync_all_pending` also skips capped entries on explicit syncs.
     fn sync_if_retries_left(&self) {
-        let pending = self.shared.lock().unwrap().offline.pending_sessions.clone();
+        let pending = self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.pending_sessions.clone();
         if !pending.is_empty() && pending.iter().all(|s| s.retry_count >= MAX_RETRY_COUNT) {
             return;
         }
@@ -149,13 +170,19 @@ impl OfflineController {
 
     fn load_pending(&self) {
         let pending = self.repo.get_pending_sessions();
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.offline.pending_sessions = pending;
     }
 
     fn sync_now(&self) {
+        // The user explicitly asked to stay offline: refreshing the queue is
+        // fine, but do not send anything to YPT or burn retry counts.
+        if self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.offline_mode {
+            self.load_pending();
+            return;
+        }
         {
-            let mut guard = self.shared.lock().unwrap();
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.offline.is_syncing = true;
         }
 
@@ -182,7 +209,7 @@ impl OfflineController {
             tr_msg("no_pending_sessions", None, None)
         };
 
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.offline.pending_sessions = pending;
         guard.offline.is_syncing = false;
         guard.offline.last_sync_message = Some(msg);

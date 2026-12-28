@@ -15,18 +15,22 @@ use crate::store::Store;
 
 pub struct GroupRepository {
     api: Arc<Mutex<ApiClient>>,
+    store: Arc<Mutex<Store>>,
 }
 
 impl GroupRepository {
     pub fn new(store: &Arc<Mutex<Store>>) -> Self {
-        Self { api: Arc::new(Mutex::new(ApiClient::new(store.clone()))) }
+        Self {
+            api: Arc::new(Mutex::new(ApiClient::new(store.clone()))),
+            store: store.clone(),
+        }
     }
 
     fn with_client<F, T>(&self, f: F) -> Result<T, ApiError>
     where
         F: FnOnce(&ApiClient) -> Result<T, ApiError>,
     {
-        let client = self.api.lock().unwrap();
+        let client = self.api.lock().unwrap_or_else(|e| e.into_inner());
         f(&client)
     }
 
@@ -34,11 +38,14 @@ impl GroupRepository {
     /// `AuthRepository.fetchUserGroups`). `None` means the request failed;
     /// `Some(empty)` means the account really has no groups.
     pub fn refresh_user_groups(&self) -> Option<Vec<GroupModel>> {
-        let splash = crate::repositories::auth::AuthRepository::new_api(&self.api).splash_login(
-            crate::constants::DEFAULT_LANGUAGE,
-            crate::constants::DEFAULT_TIMEZONE,
-            crate::constants::DEFAULT_VERSION,
-        )?;
+        // Read-only splash call: a transient rejection must never delete the
+        // stored JWT while the UI still considers the user signed in.
+        let splash = crate::repositories::auth::AuthRepository::new_api(&self.api, &self.store)
+            .fetch_splash(
+                crate::constants::DEFAULT_LANGUAGE,
+                crate::constants::DEFAULT_TIMEZONE,
+                crate::constants::DEFAULT_VERSION,
+            )?;
         let raw = splash
             .get("gs")
             .or_else(|| splash.get("groups"))

@@ -138,7 +138,8 @@ impl MptApp {
         theme::apply(&cc.egui_ctx);
 
         let store = Arc::new(Mutex::new(store::Store::load()));
-        let settings = SettingsState::from_store(&store.lock().unwrap());
+        let settings = SettingsState::from_store(&store.lock().unwrap_or_else(|e| e.into_inner()));
+        let day_reset_hour = settings.day_reset_hour;
         let shared = Arc::new(Mutex::new(Shared::default()));
 
         let timer_repo = Arc::new(TimerRepository::new(&store));
@@ -154,6 +155,9 @@ impl MptApp {
         let group_tx_for_auth = group_tx.clone();
 
         let offline_tx = spawn_offline_thread(shared.clone(), offline_repo.clone());
+        // Enqueues from the timer thread must refresh the offline worker's
+        // shared queue state so auto-replay and offline stats stay accurate.
+        offline_repo.attach_notifier(offline_tx.clone());
         let offline_tx_for_auth = offline_tx.clone();
 
         let auth_tx = spawn_auth_thread(
@@ -215,7 +219,7 @@ impl MptApp {
             subject_creating: None,
             subject_create_pending: None,
             subject_draft: String::new(),
-            day_reset_hour: SettingsState::from_store(&store.lock().unwrap()).day_reset_hour,
+            day_reset_hour,
         }
     }
     /// Send a command to the timer thread, spawning it on first use.
@@ -305,7 +309,7 @@ impl MptApp {
         self.closing = true;
         self.close_started = Some(Instant::now());
         let (has_session, busy) = {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (guard.timer.has_session(), guard.timer.busy)
         };
         self.close_saw_busy = busy;
@@ -321,7 +325,7 @@ impl MptApp {
         let Some(started) = self.close_started else {
             return;
         };
-        let busy = self.shared.lock().unwrap().timer.busy;
+        let busy = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.busy;
         self.close_saw_busy |= busy;
         // Leave once the stop landed, or once the budget elapses with the stop
         // still in flight — the snapshot keeps the rest.
@@ -348,6 +352,13 @@ impl MptApp {
         self.synced_on_entry = false;
         self.loaded_at = None;
         self.shutdown_timer();
+        // Drop the timer snapshot and offline queue before the next account
+        // bootstraps; otherwise the new account inherits a session that belongs
+        // to the previous one.
+        if let Some(args) = &self.timer_args {
+            timer_session_store::TimerSessionStore::clear(&args.deps.session_store);
+        }
+        let _ = self.offline_tx.send(OfflineCmd::Reset);
         let _ = self.group_tx.send(GroupCmd::Select(None));
         let _ = self.auth_tx.send(AuthCmd::Logout);
     }
@@ -356,13 +367,13 @@ impl MptApp {
     fn handle_focus(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if focused && !self.focused {
-            let authenticated = self.shared.lock().unwrap().auth.is_authenticated();
+            let authenticated = self.shared.lock().unwrap_or_else(|e| e.into_inner()).auth.is_authenticated();
             if authenticated {
                 self.send_timer(TimerCmd::RefreshStats);
                 let _ = self.group_tx.send(GroupCmd::Refresh);
                 // Replay a waiting queue as soon as the window is back in
                 // focus, without waiting for the 30 s probe.
-                if self.shared.lock().unwrap().offline.wants_offline() {
+                if self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline() {
                     let _ = self.offline_tx.send(OfflineCmd::Probe);
                 }
             }
@@ -431,7 +442,7 @@ impl eframe::App for MptApp {
         // Sign-out requested from the subject panel: non-blocking state machine
         // so the frame never sleeps while a live session is stopped.
         if self.logout_requested && self.logout_stop_sent.is_none() {
-            let live = self.shared.lock().unwrap().timer.has_session();
+            let live = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.has_session();
             if live {
                 self.send_timer(TimerCmd::Stop);
                 self.logout_stop_sent = Some(Instant::now());
@@ -443,7 +454,7 @@ impl eframe::App for MptApp {
         }
         // Wait for stop to settle (non-blocking)
         if let Some(sent_at) = self.logout_stop_sent {
-            let busy = self.shared.lock().unwrap().timer.busy;
+            let busy = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.busy;
             self.logout_saw_busy |= busy;
             let elapsed = sent_at.elapsed();
             // Complete once the stop actually ran and finished, or after the
@@ -454,7 +465,7 @@ impl eframe::App for MptApp {
         }
 
         let (authenticated, loading) = {
-            let guard = self.shared.lock().unwrap();
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (guard.auth.is_authenticated(), guard.auth.is_loading)
         };
         if authenticated {
@@ -462,7 +473,7 @@ impl eframe::App for MptApp {
             let _ = self.ensure_timer_thread();
             // Stamp the loaded moment once the timer thread has answered with
             // real state — that is the frame the settle should start from.
-            let booted = self.shared.lock().unwrap().timer_booted;
+            let booted = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer_booted;
             if booted && self.loaded_at.is_none() {
                 self.loaded_at = Some(Instant::now());
             }
@@ -477,7 +488,7 @@ impl eframe::App for MptApp {
 
                 if !authenticated {
                     if loading {
-                        ui::boot_screen(ui);
+                        ui::boot_screen(self, ui);
                     } else {
                         ui::login_screen(self, &ctx, ui);
                     }

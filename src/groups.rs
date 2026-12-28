@@ -75,7 +75,7 @@ impl GroupController {
                         // Clear the previous group's members right away so the
                         // strip never shows the wrong people under a new name
                         // while the fetch is in flight.
-                        let mut guard = self.shared.lock().unwrap();
+                        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                         guard.groups.studying.clear();
                         guard.groups.is_loading = true;
                         drop(guard);
@@ -103,17 +103,24 @@ impl GroupController {
             }
 
             let now = Instant::now();
-            if self.last_poll.is_none_or(|t| now.duration_since(t) >= POLL_INTERVAL) {
-                self.poll();
-            }
-            if self
-                .last_group_list
-                .is_none_or(|t| now.duration_since(t) >= GROUP_LIST_INTERVAL)
-            {
-                self.load_groups();
+            let online = !self.offline();
+            if online {
+                if self.last_poll.is_none_or(|t| now.duration_since(t) >= POLL_INTERVAL) {
+                    self.poll();
+                }
+                if self
+                    .last_group_list
+                    .is_none_or(|t| now.duration_since(t) >= GROUP_LIST_INTERVAL)
+                {
+                    self.load_groups();
+                }
+            } else {
+                // Keep the backoff timestamps fresh while offline so we do not
+                // attempt a poll on every 500 ms loop tick.
+                self.last_poll = Some(now);
+                self.last_group_list = Some(now);
             }
             // Coming back from offline: repopulate the strip right away.
-            let online = !self.offline();
             if online && !self.last_online {
                 self.refresh_selected();
             }
@@ -122,11 +129,11 @@ impl GroupController {
     }
 
     fn authenticated(&self) -> bool {
-        self.shared.lock().unwrap().auth.is_authenticated()
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).auth.is_authenticated()
     }
 
     fn offline(&self) -> bool {
-        self.shared.lock().unwrap().offline.wants_offline()
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline()
     }
 
     fn load_groups(&mut self) {
@@ -138,7 +145,7 @@ impl GroupController {
             // Failed request: keep the last known list instead of blanking the panel.
             return;
         };
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.groups.groups = groups;
         // If the selected group disappeared (left on the phone), fall back to the first.
         let valid = guard.groups.selected_group(self.selected).map(|g| g.id);
@@ -164,11 +171,11 @@ impl GroupController {
         if self.offline() || !self.authenticated() {
             return;
         }
-        let mut groups: Vec<GroupModel> = self.shared.lock().unwrap().groups.groups.clone();
+        let mut groups: Vec<GroupModel> = self.shared.lock().unwrap_or_else(|e| e.into_inner()).groups.groups.clone();
         if groups.is_empty() {
             if let Some(fetched) = self.repo.refresh_user_groups() {
                 self.last_group_list = Some(Instant::now());
-                self.shared.lock().unwrap().groups.groups = fetched.clone();
+                self.shared.lock().unwrap_or_else(|e| e.into_inner()).groups.groups = fetched.clone();
                 groups = fetched;
             }
         }
@@ -185,7 +192,7 @@ impl GroupController {
             .is_none_or(|t| t.elapsed() >= OTHER_GROUPS_INTERVAL);
         let mut studying: Option<Vec<GroupMemberModel>> = None;
         let mut counts: HashMap<i64, usize> =
-            self.shared.lock().unwrap().groups.active_counts.clone();
+            self.shared.lock().unwrap_or_else(|e| e.into_inner()).groups.active_counts.clone();
 
         for group in &groups {
             let is_selected = Some(group.id) == selected;
@@ -227,7 +234,7 @@ impl GroupController {
         if fetch_others {
             self.last_other_counts = Some(Instant::now());
         }
-        let mut guard = self.shared.lock().unwrap();
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(studying) = studying {
             guard.groups.studying = studying;
         }

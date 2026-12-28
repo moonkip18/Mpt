@@ -172,6 +172,20 @@ impl Background {
                 0.0,
                 shade,
             );
+            // Left and right edges.
+            painter.rect_filled(
+                egui::Rect::from_min_size(frame.min, Vec2::new(inset.x.max(1.0), frame.height())),
+                0.0,
+                shade,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    Pos2::new(frame.max.x - inset.x.max(1.0), frame.min.y),
+                    Vec2::new(inset.x.max(1.0), frame.height()),
+                ),
+                0.0,
+                shade,
+            );
         }
     }
 }

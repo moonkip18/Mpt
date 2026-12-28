@@ -7,6 +7,7 @@
 //! second installer. Everything slow runs on a worker thread; the UI only
 //! reads a mutex-protected state value.
 
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,6 +27,8 @@ pub enum UpdateState {
         version: String,
         url: String,
         size: u64,
+        /// SHA-256 hex digest from the GitHub release asset, when provided.
+        sha256: Option<String>,
     },
     Downloading { progress: f32 },
     /// Downloaded and staged next to the exe; a click restarts into it.
@@ -60,7 +63,7 @@ fn is_newer(release: &str, current: &str) -> bool {
     while a.last() == Some(&0) {
         a.pop();
     }
-    while a.last() == Some(&0) {
+    while b.last() == Some(&0) {
         b.pop();
     }
     let len = a.len().max(b.len());
@@ -100,9 +103,9 @@ fn spawn_check(state: UpdateShared, quiet: bool) {
     std::thread::spawn(move || {
         set(&state, UpdateState::Checking);
         match check_blocking() {
-            Ok(Some((version, url, size))) => set(
+            Ok(Some((version, url, size, sha256))) => set(
                 &state,
-                UpdateState::Available { version, url, size },
+                UpdateState::Available { version, url, size, sha256 },
             ),
             Ok(None) => set(&state, UpdateState::UpToDate),
             Err(e) => set(
@@ -117,7 +120,7 @@ fn spawn_check(state: UpdateShared, quiet: bool) {
     });
 }
 
-fn check_blocking() -> Result<Option<(String, String, u64)>, String> {
+fn check_blocking() -> Result<Option<(String, String, u64, Option<String>)>, String> {
     let client = reqwest::blocking::Client::builder()
         .user_agent("mpt-updater")
         .timeout(Duration::from_secs(20))
@@ -147,7 +150,13 @@ fn check_blocking() -> Result<Option<(String, String, u64)>, String> {
                 .to_string();
             if !url.is_empty() {
                 let size = asset["size"].as_u64().unwrap_or(0);
-                return Ok(Some((tag, url, size)));
+                // GitHub publishes `digest` as "sha256:<hex>"; use it to
+                // verify the downloaded exe before replacing the running one.
+                let sha256 = asset["digest"]
+                    .as_str()
+                    .and_then(|d| d.strip_prefix("sha256:"))
+                    .map(str::to_string);
+                return Ok(Some((tag, url, size, sha256)));
             }
         }
     }
@@ -156,14 +165,14 @@ fn check_blocking() -> Result<Option<(String, String, u64)>, String> {
 
 /// Spawn the download thread: streams the new exe to `mpt.exe.new` with
 /// progress published as a 0..1 float.
-pub fn download(state: UpdateShared, url: String) {
+pub fn download(state: UpdateShared, url: String, sha256: Option<String>) {
     std::thread::spawn(move || {
         let Some((_, new_path, _)) = staging_paths() else {
             set(&state, UpdateState::Failed("could not locate the exe".into()));
             return;
         };
         set(&state, UpdateState::Downloading { progress: 0.0 });
-        match download_blocking(&url, &new_path, &state) {
+        match download_blocking(&url, &new_path, &state, sha256.as_deref()) {
             Ok(()) => set(&state, UpdateState::Ready),
             Err(e) => {
                 let _ = std::fs::remove_file(&new_path);
@@ -173,7 +182,12 @@ pub fn download(state: UpdateShared, url: String) {
     });
 }
 
-fn download_blocking(url: &str, dest: &std::path::Path, state: &UpdateShared) -> Result<(), String> {
+fn download_blocking(
+    url: &str,
+    dest: &std::path::Path,
+    state: &UpdateShared,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
     let client = reqwest::blocking::Client::builder()
         .user_agent("mpt-updater")
         .connect_timeout(Duration::from_secs(20))
@@ -189,6 +203,7 @@ fn download_blocking(url: &str, dest: &std::path::Path, state: &UpdateShared) ->
 
     let mut file = std::fs::File::create(dest)
         .map_err(|e| format!("could not write next to the exe: {e}"))?;
+    let mut hasher = Sha256::new();
     let mut done: u64 = 0;
     use std::io::{Read, Write};
     let mut buffer = [0u8; 64 * 1024];
@@ -198,11 +213,19 @@ fn download_blocking(url: &str, dest: &std::path::Path, state: &UpdateShared) ->
             break;
         }
         file.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
+        hasher.update(&buffer[..n]);
         done += n as u64;
         let progress = if total > 0 { done as f32 / total as f32 } else { 0.0 };
         set(state, UpdateState::Downloading { progress });
     }
     file.flush().ok();
+    drop(file);
+    if let Some(expected) = expected_sha256 {
+        let actual = format!("{:x}", hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err("downloaded update failed checksum verification".into());
+        }
+    }
     Ok(())
 }
 
@@ -261,7 +284,7 @@ pub fn cleanup_old() {
 }
 
 fn set(state: &UpdateShared, s: UpdateState) {
-    *state.lock().unwrap() = s;
+    *state.lock().unwrap_or_else(|e| e.into_inner()) = s;
 }
 
 #[cfg(test)]

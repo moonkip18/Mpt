@@ -211,9 +211,12 @@ pub fn title_bar(
 
 // ---------------------------------------------------------------- boot/login
 
-pub fn boot_screen(ui: &mut Ui) {
+pub fn boot_screen(app: &mut MptApp, ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(ui.available_size_before_wrap(), Sense::hover());
     spinner(ui, rect.center(), 16.0, INK_FAINT);
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let _ = app.auth_tx.send(AuthCmd::CancelGoogle);
+    }
 }
 
 /// Login: title bar, ground gradient, a centered 360 px column.
@@ -224,11 +227,11 @@ pub fn login_screen(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui) {
     let body_size = ui.available_size_before_wrap();
     let (body_rect, _) = ui.allocate_exact_size(body_size, Sense::hover());
 
-    let auth_loading = app.shared.lock().unwrap().auth.is_loading;
+    let auth_loading = app.shared.lock().unwrap_or_else(|e| e.into_inner()).auth.is_loading;
     let error = app
         .local_error
         .clone()
-        .or_else(|| app.shared.lock().unwrap().auth.error_message.clone());
+        .or_else(|| app.shared.lock().unwrap_or_else(|e| e.into_inner()).auth.error_message.clone());
 
     ui.scope_builder(
         egui::UiBuilder::new()

@@ -41,10 +41,11 @@ struct Snap {
     offline: OfflineSyncState,
     groups: GroupsState,
     user_name: String,
+    day_reset_hour: i64,
 }
 
 fn snapshot(app: &MptApp) -> Snap {
-    let guard = app.shared.lock().unwrap();
+    let guard = app.shared.lock().unwrap_or_else(|e| e.into_inner());
     Snap {
         timer: guard.timer.clone(),
         offline: guard.offline.clone(),
@@ -55,12 +56,49 @@ fn snapshot(app: &MptApp) -> Snap {
             .as_ref()
             .map(|u| u.name.clone())
             .unwrap_or_default(),
+        day_reset_hour: app.day_reset_hour,
     }
+}
+
+/// Today's per-subject numbers as shown in the panel: server stats plus any
+/// queued offline stops for this study day, plus the live unsynced clock.
+/// Both the header total and the panel use this so they never disagree.
+fn effective_stats(snap: &Snap) -> crate::daily_stats::DailyStats {
+    if !snap.offline.wants_offline() {
+        return snap.timer.display_stats();
+    }
+    let today = snap.timer.stats.date.clone();
+    let mut grouped: Vec<(i64, String, i64)> = Vec::new();
+    for s in &snap.offline.pending_sessions {
+        let date = crate::utils::study_date::get_study_date_string(
+            chrono::DateTime::from_timestamp_millis(s.start_at)
+                .map(|d| d.with_timezone(&chrono::Local))
+                .unwrap_or_else(chrono::Local::now),
+            snap.day_reset_hour as u32,
+        );
+        if date != today {
+            continue;
+        }
+        if let Some(g) = grouped.iter_mut().find(|g| g.0 == s.subject_id) {
+            g.2 += s.study_ms;
+        } else {
+            grouped.push((s.subject_id, s.subject_title.clone(), s.study_ms));
+        }
+    }
+    let mut stats = snap.timer.stats.clone();
+    for (id, title, ms) in &grouped {
+        stats = stats.with_live_delta(Some(*id), Some(title.as_str()), *ms);
+    }
+    stats.with_live_delta(
+        snap.timer.current_subject.as_ref().map(|s| s.id),
+        snap.timer.current_subject.as_ref().map(|s| s.title.as_str()),
+        snap.timer.live_delta_ms(),
+    )
 }
 
 /// Entry point from `main`.
 pub fn home_screen(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui) {
-    let booted = app.shared.lock().unwrap().timer_booted;
+    let booted = app.shared.lock().unwrap_or_else(|e| e.into_inner()).timer_booted;
     let actions = title_bar(ctx, ui, app.logo.as_ref(), true, app.is_mini);
     hairline(ui);
 
@@ -77,11 +115,9 @@ pub fn home_screen(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui) {
 
     if !app.synced_on_entry {
         app.synced_on_entry = true;
+        // One command lets the worker load the queue and sync it if needed;
+        // reading shared state here would race the worker's reply.
         let _ = app.offline_tx.send(OfflineCmd::LoadPending);
-        let pending = app.shared.lock().unwrap().offline.has_pending();
-        if pending {
-            let _ = app.offline_tx.send(OfflineCmd::SyncNow);
-        }
     }
 
     let snap = snapshot(app);
@@ -175,10 +211,15 @@ fn header(ui: &mut Ui, inner: Rect, snap: &Snap) {
         caps,
         INK_FAINT,
     );
+    // Show the study day (which rolls over at day_reset_hour), not the wall
+    // clock date, so the header and the day's totals agree after midnight.
+    let day_label = chrono::NaiveDate::parse_from_str(&t.stats.date, "%Y-%m-%d")
+        .map(format_day_label)
+        .unwrap_or_else(|_| format_day_label(chrono::Local::now().date_naive()));
     ui.painter().text(
         Pos2::new(inner.min.x, inner.min.y + 19.0),
         Align2::LEFT_TOP,
-        format_day_label(chrono::Local::now().date_naive()),
+        day_label,
         font(20.0, fonts::DISPLAY),
         INK,
     );
@@ -195,7 +236,7 @@ fn header(ui: &mut Ui, inner: Rect, snap: &Snap) {
     ui.painter().text(
         Pos2::new(right, inner.min.y + 15.0),
         Align2::RIGHT_TOP,
-        format_hm(t.display_total_ms()),
+        format_hm(effective_stats(snap).total_ms),
         font(26.0, fonts::MONO),
         INK,
     );
@@ -743,42 +784,7 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
         Pos2::new(rect.min.x + 20.0, rect.min.y + 26.0),
         Pos2::new(rect.max.x - 20.0, rect.max.y - 18.0),
     );
-    // In offline mode the queued sessions are not on the server yet, so the
-    // day's numbers are built locally: server stats, then every queued stop
-    // folded into its own subject row, then the live clock. Palette colours
-    // match rows; sessions from earlier days stay out of today's total
-    // because they are keyed by their own study date below.
-    let stats = if snap.offline.wants_offline() {
-        let today = snap.timer.stats.date.clone();
-        let mut grouped: Vec<(i64, String, i64)> = Vec::new();
-        for s in &snap.offline.pending_sessions {
-            let date = crate::utils::study_date::get_study_date_string(
-                chrono::DateTime::from_timestamp_millis(s.start_at)
-                    .map(|d| d.with_timezone(&chrono::Local))
-                    .unwrap_or_else(chrono::Local::now),
-                app.day_reset_hour as u32,
-            );
-            if date != today {
-                continue;
-            }
-            if let Some(g) = grouped.iter_mut().find(|g| g.0 == s.subject_id) {
-                g.2 += s.study_ms;
-            } else {
-                grouped.push((s.subject_id, s.subject_title.clone(), s.study_ms));
-            }
-        }
-        let mut stats = snap.timer.stats.clone();
-        for (id, title, ms) in &grouped {
-            stats = stats.with_live_delta(Some(*id), Some(title.as_str()), *ms);
-        }
-        stats.with_live_delta(
-            snap.timer.current_subject.as_ref().map(|s| s.id),
-            snap.timer.current_subject.as_ref().map(|s| s.title.as_str()),
-            snap.timer.live_delta_ms(),
-        )
-    } else {
-        snap.timer.display_stats()
-    };
+    let stats = effective_stats(snap);
     let idle = !snap.timer.is_running && !snap.timer.is_resting;
     let current_id = snap.timer.current_subject.as_ref().map(|s| s.id);
 
@@ -1039,7 +1045,7 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
 /// is actually available. The check runs once at startup, silently; only
 /// Available, Ready and Failed ever paint.
 fn update_button(app: &mut MptApp, ui: &mut Ui, rect: Rect) {
-    let state = app.update.lock().unwrap().clone();
+    let state = app.update.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // Repaint while the state can move on its own (progress line).
     if matches!(state, crate::updater::UpdateState::Downloading { .. }) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
@@ -1103,8 +1109,8 @@ fn update_button(app: &mut MptApp, ui: &mut Ui, rect: Rect) {
         crate::updater::UpdateState::Failed(_) => {
             crate::updater::check(app.update.clone());
         }
-        crate::updater::UpdateState::Available { url, .. } => {
-            crate::updater::download(app.update.clone(), url);
+        crate::updater::UpdateState::Available { url, sha256, .. } => {
+            crate::updater::download(app.update.clone(), url, sha256);
         }
         crate::updater::UpdateState::Ready => {
             crate::updater::apply(app.update.clone());
@@ -1290,14 +1296,14 @@ fn group_block(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap) {
         );
     }
 
-    // Keep animating: live members pulse at full rate, the rest only blink on
-    // a slow cycle, so 10 fps is plenty when nobody is live.
-    if studying.iter().any(|m| m.is_active()) {
-        ui.ctx().request_repaint();
+    // Throttle the studicon animation to ~15 fps instead of requesting a
+    // full-rate repaint every frame, which kept the whole UI at 60+ fps.
+    let interval = if studying.iter().any(|m| m.is_active()) {
+        std::time::Duration::from_millis(66)
     } else {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(100));
-    }
+        std::time::Duration::from_millis(200)
+    };
+    ui.ctx().request_repaint_after(interval);
 }
 
 /// Draw a minimal studicon character - a cute, simple figure that represents

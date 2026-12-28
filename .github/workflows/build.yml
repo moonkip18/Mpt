@@ -23,6 +23,9 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Clippy
+        run: cargo clippy --locked --all-targets
+
       - name: Build
         run: cargo build --release --locked
 
@@ -65,19 +68,17 @@ jobs:
             Mpt.exe
             Mpt-Setup-*.exe
           body: |
-            This is version 1.2.1 — polish and reliability fixes on top of the 1.2 group-presence update.
+            This is version 1.2.2 — reliability and correctness fixes on top of 1.2.1.
 
             Fixed:
-            - Queued offline sessions now replay automatically once the connection returns, even when offline mode was only inferred from a dropped connection; the queue is also probed when the window regains focus.
-            - Signing out resets the timer boot/settle state so the next account waits for its own bootstrap.
-            - Group presence stops polling while signed out, keeps the last known group list when a refresh fails, shows "Loading…" while switching groups, and refreshes non-selected groups every 2 minutes instead of every 30 seconds.
-            - Offline sync stops the pass when the network is dead instead of timing out once per queued session, and skips sessions that reached the 10-attempt retry cap.
-            - The in-app updater only offers strictly newer versions, so a downgrade tag can never trigger an update.
-            - Removed the dead avatar cache/prefetch and CDN avatar helper path; studicons are drawn locally.
-            - Added unit tests for daily stats, offline queue persistence/retry, timer snapshot restore, API client request/error handling and updater version comparison.
+            - Offline auto-replay now makes a real authenticated health check, so a dropped connection no longer exits offline mode prematurely and burns through the retry cap on queued sessions.
+            - Enqueues from the timer thread immediately refresh the offline worker's shared queue, so queued stops appear in the panel and replay without waiting for a restart.
+            - Signing out clears the offline queue and the active session snapshot, preventing one account's sessions from being replayed onto another.
+            - Pausing no longer wipes other subjects' totals from the day's panel when a stop response omits daily totals.
+            - Group presence no longer deletes the stored sign-in token on a transient rejection, and reuses the shared settings store.
+            - Google sign-in callback responses are valid HTTP/1.1, and Escape cancels a pending Google sign-in instead of blocking the auth worker for 180 seconds.
+            - The in-app updater fixes a version-comparison typo and verifies the downloaded executable against GitHub's SHA-256 digest before applying it.
+            - Settings defaults are consistent, the day-reset hour is honoured in daily-log queries, persistence writes are atomic, mutex poisoning no longer cascades across threads, and header/panel totals and dates always agree.
+            - Throttled group-animation repaints and completed the background vignette to all four edges.
 
-            1.2 features still included:
-            - Group presence panel with the top 4 members of the selected group by today's study time, procedural studicon avatars, live indicators, group switcher dropdown, and "No activity today" empty state.
-            - Non-blocking sign-out and hardened offline queue persistence, token expiry handling, timer edge cases and update rollback.
-
-            Assets: Mpt-windows-x64.zip (portable), Mpt.exe (used by the in-app updater), and Mpt-Setup-1.2.1.exe (per-user installer).
+            Assets: Mpt-windows-x64.zip (portable), Mpt.exe (used by the in-app updater), and Mpt-Setup-1.2.2.exe (per-user installer).

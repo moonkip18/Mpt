@@ -1,5 +1,6 @@
 //! Port of `lib/features/settings/settings_notifier.dart`.
 
+use crate::constants::{DEFAULT_LANGUAGE, DEFAULT_TIMEZONE};
 use crate::store::Store;
 
 const LANGUAGE_KEY: &str = "mpt_language";
@@ -19,9 +20,9 @@ pub struct SettingsState {
 impl Default for SettingsState {
     fn default() -> Self {
         Self {
-            selected_language: "en".into(),
-            day_reset_hour: 5,
-            timezone: "Asia/Tehran".into(),
+            selected_language: DEFAULT_LANGUAGE.into(),
+            day_reset_hour: crate::utils::study_date::DEFAULT_RESET_HOUR as i64,
+            timezone: DEFAULT_TIMEZONE.into(),
         }
     }
 }
@@ -33,11 +34,13 @@ impl SettingsState {
                 .prefs_get_string(LANGUAGE_KEY)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "en".into()),
-            day_reset_hour: store.prefs_get_int(DAY_RESET_KEY).unwrap_or(5),
+            day_reset_hour: store
+                .prefs_get_int(DAY_RESET_KEY)
+                .unwrap_or(crate::utils::study_date::DEFAULT_RESET_HOUR as i64),
             timezone: store
                 .prefs_get_string(TIMEZONE_KEY)
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Asia/Tehran".into()),
+                .unwrap_or_else(|| DEFAULT_TIMEZONE.into()),
         }
     }
 

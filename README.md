@@ -22,7 +22,18 @@ Five things, on purpose:
 
 Plus a **mini player**: the same window, shrunk to 360×148 and pinned on top, with subject, clock and the two actions that matter.
 
-## What's new in 1.2.1
+## What's new in 1.2.2
+
+- Fixed offline auto-replay: the connectivity probe now makes a real authenticated request, so a dropped connection no longer exits offline mode prematurely and burns through the retry cap on queued sessions.
+- Enqueues from the timer thread now refresh the offline worker's shared queue immediately, so queued stops show up in the panel and trigger replay without waiting for the next launch.
+- Signing out now clears the offline queue and the active session snapshot, so switching accounts can never replay one account's sessions onto another.
+- Pausing no longer wipes the other subjects' totals from the day's panel when a stop response omits daily totals.
+- Group presence no longer deletes the stored sign-in token on a transient rejection, and its read-only splash call now reuses the shared store.
+- Google sign-in responses are valid HTTP, and Escape cancels a pending Google sign-in instead of blocking the auth worker for 180 seconds.
+- The in-app updater fixes a version-comparison typo and verifies the downloaded executable against GitHub's SHA-256 digest before applying it.
+- Settings defaults are consistent across the app, the day-reset hour is honoured in daily-log queries, persistence writes are atomic, mutex poisoning no longer cascades across threads, and the header/panel totals and date always agree.
+
+## Earlier in 1.2.1
 
 - Queued offline sessions now replay automatically once the connection returns, even when offline mode was only inferred from a dropped connection (and the queue is probed again when the window regains focus).
 - Signing out resets the boot/settle state, so the next account waits for its own timer bootstrap.
