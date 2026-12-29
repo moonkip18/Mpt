@@ -287,7 +287,8 @@ impl AuthController {
             ));
             return;
         }
-        let info = match google.authenticate(std::time::Duration::from_secs(180)) {
+        let proxy_route = crate::settings::read_proxy_route(self.repo.store_handle());
+        let info = match google.authenticate(std::time::Duration::from_secs(180), proxy_route.as_ref()) {
             Ok(info) => info,
             Err(OAuthException { message, is_cancelled }) => {
                 if is_cancelled {
@@ -383,7 +384,7 @@ impl AuthController {
         }
     }
 
-    fn logout(&self) {
+    fn logout(&mut self) {
         self.repo.logout();
         self.pending_google = None;
         self.google_cancel.store(true, Ordering::SeqCst);

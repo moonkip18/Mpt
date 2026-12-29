@@ -335,7 +335,7 @@ impl TimerController {
     /// while keeping the automated post guarded by `overrun_posted`.
     fn pomodoro_wake_delay(&self) -> Option<StdDuration> {
         let now = self.now();
-        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = &guard.timer;
         if t.busy || !t.is_pomodoro() {
             return None;
@@ -562,7 +562,7 @@ impl TimerController {
     // -------------------------------------------------------------- session
 
     /// Returns false when the snapshot is stale and was discarded.
-    fn restore(&self, snapshot: TimerSessionSnapshot) -> bool {
+    fn restore(&mut self, snapshot: TimerSessionSnapshot) -> bool {
         let now = self.now();
         // A snapshot older than a day must not resurrect a session and inflate
         // reported study time (the store filters by wall clock; this also
@@ -886,7 +886,7 @@ impl TimerController {
             t.focus_target_ms = focus_target;
             t.break_target_ms = break_target;
             t.focus_ceiling_ms = 0;
-            if let Some(subject) = subject { t.current_subject = Some(subject); }
+            if let Some(subject) = subject.clone() { t.current_subject = Some(subject); }
             drop(guard);
             if !self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.is_resting {
                 self.clear_snapshot();
@@ -1228,7 +1228,7 @@ impl TimerController {
 
     fn apply_engine_settings(&mut self, next: SettingsState) {
         self.settings = next;
-        let (idle, active_mode, active_focus, active_break) = {
+        let (idle, _active_mode, active_focus, active_break) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let t = &guard.timer;
             (!t.is_running && !t.is_resting && t.session_elapsed_ms == 0 && !t.busy,

@@ -255,7 +255,7 @@ pub fn test_profile(route: Option<SocksRoute>) -> (Profile, &'static str, Option
         host: ProxyCheckState::TARGET.0,
         port: ProxyCheckState::TARGET.1,
         route,
-    }, ProxyCheckState::route_key(saved.as_ref()), saved)
+    }, "", saved)
 }
 
 pub fn default_route() -> SocksRoute {

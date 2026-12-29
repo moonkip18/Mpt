@@ -498,7 +498,7 @@ fn validate_id_token(token: &str, client_id: &str, socks: Option<&SocksRoute>, n
             let keys = cache.as_ref().unwrap().keys.clone();
             validate_google_id_token(token, client_id, &[], &keys, now, Some(nonce))
         }
-        Ok(keys) => {
+        Ok(_) => {
             // Some valid responses have no explicit key list when a key was
             // rotated; cached signatures still work for up to ten minutes.
             if let Some(keys) = cache.as_ref().filter(|c| now.saturating_sub(c.fetched_at) < 600).map(|c| c.keys.clone()) {

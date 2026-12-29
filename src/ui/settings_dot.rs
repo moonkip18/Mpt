@@ -285,7 +285,7 @@ fn sparkle(ui: &Ui, center: Pos2, radius: f32, color: Color32, fill: bool) {
 fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     let mut apply_mode: Option<TimerMode> = None;
     let mut changed_mode = app.settings_draft.timer_mode;
-    let mut mode_locked = false;
+    let mode_locked = false;
     let mut changed_host = app.settings_draft.proxy_host.clone();
     let mut changed_port = app.settings_draft.proxy_port.clone();
     let mut changed_proxy = app.settings_draft.proxy_enabled;

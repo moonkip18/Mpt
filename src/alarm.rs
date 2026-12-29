@@ -88,7 +88,7 @@ pub fn stop() {
 
 fn wake(ctx: &egui::Context, sound: AlarmSound, arm_snooze: bool) {
     if arm_snooze {
-        ctx.memory_mut(|m| m.data.insert_temp(pod_snooze_id(), sound));
+        ctx.memory_mut(|m| m.data.insert_temp(pod_snooze_id(), Some(sound)));
     }
     ctx.request_repaint();
 }
@@ -96,10 +96,14 @@ fn wake(ctx: &egui::Context, sound: AlarmSound, arm_snooze: bool) {
 pub fn snooze_until(ctx: egui::Context, sound: AlarmSound) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(9 * 60));
-        if ctx.memory_mut(|m| m.data.get_temp::<AlarmSound>(pod_snooze_id())) == Some(sound) {
+        if matches!(ctx.memory_mut(|m| m.data.get_temp::<Option<AlarmSound>>(pod_snooze_id())), Some(Some(current)) if current == sound) {
             preview(sound, ctx);
         }
     });
+}
+
+pub fn snooze_is_armed(ctx: &egui::Context, sound: AlarmSound) -> bool {
+    matches!(ctx.memory_mut(|m| m.data.get_temp::<Option<AlarmSound>>(pod_snooze_id())), Some(Some(current)) if current == sound)
 }
 
 #[allow(deprecated)]

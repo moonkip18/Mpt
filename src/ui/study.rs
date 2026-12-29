@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 
 use crate::groups::STRIP_SLOTS;
+use crate::settings::AlarmSound as PodSound;
 use crate::models::GroupMemberModel;
 use crate::offline_sync::OfflineCmd;
 use crate::state::{GroupsState, OfflineSyncState, TimerState};
@@ -406,12 +407,12 @@ fn clock_block(ui: &mut Ui, at: Pos2, width: f32, room: f32, snap: &Snap) {
 /// acknowledge it once without counting any extra time. Trigger is stored per
 /// context and is keyed by the actual natural completion, never by Stop/Skip.
 pub fn pump_pod_end(app: &mut MptApp, ctx: &egui::Context) {
-    use crate::settings::AlarmSound;
     let _ = app;
-    let pending = ctx.memory_mut(|m| m.data.get_temp::<AlarmSound>(crate::alarm::pod_snooze_id()));
-    if pending.is_some() {
-        let armed = ctx.memory_mut(|m| m.data.remove_temp::<AlarmSound>(crate::alarm::pod_snooze_id()));
-        if let Some(sound) = armed { crate::alarm::preview(sound, ctx.clone()); }
+    if let Some(Some(sound)) = ctx.memory_mut(|m| m.data.get_temp::<Option<crate::settings::AlarmSound>>(crate::alarm::pod_snooze_id())) {
+        if crate::alarm::snooze_is_armed(ctx, sound) {
+            ctx.memory_mut(|m| m.data.remove_temp::<Option<crate::settings::AlarmSound>>(crate::alarm::pod_snooze_id()));
+            crate::alarm::preview(sound, ctx.clone());
+        }
     }
 }
 
@@ -1960,7 +1961,7 @@ fn mini_pomodoro(app: &mut MptApp, ui: &mut Ui, inner: &Rect, snap: &Snap) {
     let block_h = title_galley.size().y + 2.0 + clock.size().y;
     let top = inner.center().y - block_h * 0.5;
     if running { ui.painter().circle_filled(Pos2::new(inner.min.x + 2.0, top + title_galley.size().y * 0.5), 2.0, ACCENT); }
-    ui.painter().galley(Pos2::new(inner.min.x, top), title_galley, INK_DIM);
+    ui.painter().galley(Pos2::new(inner.min.x, top), title_galley.clone(), INK_DIM);
     ui.painter().galley(Pos2::new(inner.min.x, top + title_galley.size().y + 2.0), clock, if running { INK } else { INK_DIM });
     let y = inner.center().y - 18.0;
     let toggle = Rect::from_min_size(Pos2::new(inner.max.x - 72.0, y), Vec2::splat(36.0));

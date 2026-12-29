@@ -113,6 +113,14 @@ pub const PROXY_DEFAULT_PORT: u16 = 10808;
 pub const FOCUS_MINUTES: std::ops::RangeInclusive<i64> = 1..=360;
 pub const BREAK_MINUTES: std::ops::RangeInclusive<i64> = 1..=180;
 
+/// Read the user's current Google back-channel route from the shared store.
+/// The saved route is off by default; executor/browser traffic is unaffected.
+pub fn read_proxy_route(store: &std::sync::Arc<std::sync::Mutex<Store>>) -> Option<crate::network::SocksRoute> {
+    let __store = store.lock().ok()?;
+    let settings = SettingsState::from_store(&__store);
+    settings.google_proxy_route()
+}
+
 fn parse_port(value: Option<String>) -> Option<u16> {
     value.and_then(|s| s.trim().parse::<u16>().ok()).filter(|port| *port > 0)
 }
