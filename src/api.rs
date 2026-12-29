@@ -90,7 +90,7 @@ impl ApiClient {
 
     /// The live saved YPT route, read only when selecting/recycling a pool.
     pub fn selected_route(&self) -> Option<SocksRoute> {
-        let settings = SettingsState::from_store(&self.store.lock().ok()?);
+        let settings = SettingsState::from_store(&*self.store.lock().ok()?);
         settings.configured_proxy_route()
     }
 
@@ -103,7 +103,7 @@ impl ApiClient {
         let mut route = self.route.lock().unwrap_or_else(|e| e.into_inner());
         let mut slot = self.client.lock().unwrap_or_else(|e| e.into_inner());
         if route.as_ref() == Some(&wanted) && slot.is_some() {
-            return wanted.socks;
+            return wanted.socks.clone();
         }
         // Force closure of the previous pool (it may still hold a healthy old
         // route). If the new route cannot be built, drop the stale client too:
@@ -113,7 +113,8 @@ impl ApiClient {
         drop(route);
         drop(slot);
         drop(old);
-        match client_for(&wanted.profile, wanted.socks.as_ref()) {
+        let intended = wanted.socks.clone();
+        match client_for(&wanted.profile, intended.as_ref()) {
             Ok(client) => {
                 *self.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
             }
@@ -123,7 +124,7 @@ impl ApiClient {
                 self.route.lock().unwrap_or_else(|e| e.into_inner()).take();
             }
         }
-        wanted.socks
+        intended
     }
 
     fn current_client(&self) -> Result<reqwest::blocking::Client, ApiError> {
@@ -359,7 +360,7 @@ mod route_tests {
             stream.read_exact(&mut destination).unwrap();
             let mut port = [0u8; 2];
             stream.read_exact(&mut port).unwrap();
-            (head[3], String::from_utf8_lossy(&destination), u16::from_be_bytes(port))
+            (head[3], destination, u16::from_be_bytes(port))
         });
         let store = Arc::new(Mutex::new(Store::in_memory()));
         {
@@ -376,7 +377,7 @@ mod route_tests {
         assert!(api.get("/probe", None, None).is_err());
         let (atyp, domain, port) = handle.join().unwrap();
         assert_eq!(atyp, 3);
-        assert_eq!(domain, "ypt.example.invalid");
+        assert_eq!(domain.as_slice(), b"ypt.example.invalid");
         assert_eq!(port, 80);
         assert!(store.lock().unwrap().prefs_get_bool("mpt_socks5_enabled") == Some(true));
         assert!(api.selected_route().is_some());

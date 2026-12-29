@@ -45,7 +45,7 @@ impl SocksRoute {
 
 /// Only these profiles choose a route in Mpt. An updater (for example) is not
 /// silently moved behind a SOCKS listener that may not be running.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Profile {
     /// Interactive sign-in pages/token exchange for a particular provider.
     Google,
@@ -57,6 +57,12 @@ pub enum Profile {
         port: u16,
         route: Option<SocksRoute>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub profile: Profile,
+    pub socks: Option<SocksRoute>,
 }
 
 impl SettingsState {
@@ -87,7 +93,7 @@ pub fn client_for(
     profile: &Profile,
     socks: Option<&SocksRoute>,
 ) -> Result<reqwest::blocking::Client, String> {
-    let (connect, timeout) = match profile {
+    let (connect, timeout) = match *profile {
         Profile::Ypt => (Duration::from_secs(15), Duration::from_secs(15)),
         Profile::Google => (Duration::from_secs(15), Duration::from_secs(20)),
         Profile::ConnectionTest { .. } => (Duration::from_secs(6), Duration::from_secs(8)),
@@ -243,12 +249,13 @@ impl ProxyCheckState {
     }
 }
 
-pub fn test_profile(route: Option<SocksRoute>) -> Profile {
-    Profile::ConnectionTest {
+pub fn test_profile(route: Option<SocksRoute>) -> (Profile, &'static str, Option<SocksRoute>) {
+    let saved = route.clone();
+    (Profile::ConnectionTest {
         host: ProxyCheckState::TARGET.0,
         port: ProxyCheckState::TARGET.1,
         route,
-    }
+    }, ProxyCheckState::route_key(saved.as_ref()), saved)
 }
 
 pub fn default_route() -> SocksRoute {
@@ -303,15 +310,15 @@ mod tests {
     fn stale_check_reply_never_replaces_a_new_test_or_cleared_result() {
         let mut state = ProxyCheckState::default();
         let route = Some(SocksRoute { host: "127.0.0.1".into(), port: 10808 });
-        let (gen, _, _, _) = state.start(true, route.clone(), true).unwrap();
+        let (first_id, _, _, _) = state.start(true, route.clone(), true).unwrap();
         assert!(state.start(true, route, true).is_none(), "clicking again does not duplicate");
-        assert!(state.finish(gen, TestResult { ok: true, message: "Connected".into() }));
-        let (gen2, _, _, _) = state.start(false, None, true).unwrap();
+        assert!(state.finish(first_id, TestResult { ok: true, message: "Connected".into() }));
+        let (second_id, _, _, _) = state.start(false, None, true).unwrap();
         // A late success from the SOCKS draft cannot paint the direct draft green.
-        assert!(!state.finish(gen, TestResult { ok: true, message: "Connected".into() }));
+        assert!(!state.finish(first_id, TestResult { ok: true, message: "Connected".into() }));
         assert!(state.is_testing());
         state.clear_result();
-        assert!(!state.finish(gen2, TestResult { ok: true, message: "Connected".into() }));
+        assert!(!state.finish(second_id, TestResult { ok: true, message: "Connected".into() }));
         assert!(state.testing.is_none());
         assert!(state.result.is_none());
     }
@@ -319,13 +326,13 @@ mod tests {
     #[test]
     fn draft_change_invalidates_only_the_matching_inflight_check() {
         let mut state = ProxyCheckState::default();
-        let (gen, _, _, _) = state.start(false, None, true).unwrap();
+        let (first_id, _, _, _) = state.start(false, None, true).unwrap();
         // A saved-settings check may have been started with the same route key.
         state.testing.as_mut().unwrap().1 = false;
         assert!(!state.invalidate_if_changed(&ProxyCheckState::route_key(None)));
         assert!(state.testing.is_some());
         state.testing.as_mut().unwrap().1 = true;
         assert!(state.invalidate_if_changed("proxy:socks5h://127.0.0.1:1999"));
-        assert!(!state.finish(gen, TestResult { ok: true, message: "stale".into() }));
+        assert!(!state.finish(first_id, TestResult { ok: true, message: "stale".into() }));
     }
 }

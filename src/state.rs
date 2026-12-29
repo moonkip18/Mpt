@@ -151,12 +151,6 @@ impl TimerState {
         )
     }
 
-    /// A live focus block counts only time up to its own target, even if the
-    /// timer worker hasn't yet persisted a completed block at the next tick.
-    pub fn display_total_ms(&self) -> i64 {
-        self.stats.total_ms + (self.focused_ms() - self.last_synced_ms).max(0)
-    }
-
     pub fn clear_notice(&mut self) {
         self.notice = None;
     }

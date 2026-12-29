@@ -386,7 +386,7 @@ fn clock_block(ui: &mut Ui, at: Pos2, width: f32, room: f32, snap: &Snap) {
         ], leaf, Stroke::NONE));
         ui.painter().line_segment([pt(0.00, -0.60), pt(0.13, -0.83)], Stroke::new(2.2, leaf));
         let _ = (salt, rice);
-        if phase {
+        if t.is_running {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
@@ -398,10 +398,10 @@ fn clock_block(ui: &mut Ui, at: Pos2, width: f32, room: f32, snap: &Snap) {
 pub fn pump_pod_end(app: &mut MptApp, ctx: &egui::Context) {
     use crate::settings::AlarmSound;
     let _ = app;
-    let pending = ctx.memory_mut(|m| m.data.get_temp::<Option<AlarmSound>>(crate::alarm::pod_snooze_id()));
-    if let Some(Some(sound)) = pending {
-        let armed = ctx.memory_mut(|m| m.data.remove_temp::<Option<AlarmSound>>(crate::alarm::pod_snooze_id()));
-        if let Some(Some(sound)) = armed { crate::alarm::preview(sound, ctx.clone()); }
+    let pending = ctx.memory_mut(|m| m.data.get_temp::<AlarmSound>(crate::alarm::pod_snooze_id()));
+    if let Some(sound) = pending {
+        let armed = ctx.memory_mut(|m| m.data.remove_temp::<AlarmSound>(crate::alarm::pod_snooze_id()));
+        if let Some(sound) = armed { crate::alarm::preview(sound, ctx.clone()); }
     }
 }
 

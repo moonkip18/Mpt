@@ -89,6 +89,8 @@ impl TimerSessionSnapshot {
     /// Used only for a snapshot with an explicitly unknown mode. With no valid
     /// anchor it expires instead of resuming an arbitrary idle clock.
     fn invalid() -> Self {
+        // `None` in JSON is the legacy Stopwatch shape, not an invalid mode.
+        // Reject unknown strings earlier with an expired snapshot.
         Self {
             subject_id: -1, subject_title: String::new(), segment_start_at: None,
             accumulated_ms: 0, is_resting: false, rest_start_at: None, session_rest_ms: 0,

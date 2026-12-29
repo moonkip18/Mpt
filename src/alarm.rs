@@ -3,7 +3,7 @@
 //! a muted or blocked toast never holds up the timer transition.
 
 use std::f64::consts::PI;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 use std::time::Duration;
 
 use base64::Engine;
@@ -18,7 +18,7 @@ unsafe extern "system" {
 
 /// A pause marks the end of a chime in-app. Preview, natural completion and
 /// Stop share one slot so a preview cannot later interrupt a real alarm.
-static SOUND: parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>> = parking_lot::Mutex::new(None);
+static SOUND: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
 
 fn play(sound: AlarmSound, finish_after: Duration, wake_on_finish: impl FnOnce(AlarmSound) + Send + 'static) {
     std::thread::spawn(move || {
@@ -32,7 +32,7 @@ fn play(sound: AlarmSound, finish_after: Duration, wake_on_finish: impl FnOnce(A
         // A newer preview or Stop dismisses this wait immediately. A finished
         // chime stays silent; dropping it does not request a system sound.
         let _ = rx.recv_timeout(finish_after);
-        if is_current(&rx) {
+        if is_current(&tx) {
             stop_sound();
         }
         wake_on_finish(sound);
@@ -58,7 +58,11 @@ pub fn preview(sound: AlarmSound, ctx: egui::Context) {
 pub fn focus_complete(sound: AlarmSound, sound_on: bool, notify: bool, ctx: egui::Context, subject: Option<String>, break_minutes: i64) {
     replace_sound();
     if sound_on {
-        play(sound, chime_len(sound), move |sound| wake(&ctx, sound, true));
+        let sound_ctx = ctx.clone();
+        play(sound, chime_len(sound), move |s| {
+            wake(&sound_ctx, s, true);
+            snooze_until(sound_ctx, s);
+        });
         if notify {
             // Separate thread: the toast process starts immediately and never
             // waits for the sound to finish or blocks the timer worker.
@@ -80,15 +84,21 @@ pub fn stop() {
 
 fn wake(ctx: &egui::Context, sound: AlarmSound, arm_snooze: bool) {
     if arm_snooze {
-        ctx.memory_mut(|m| m.data.insert_temp(pod_snooze_id(), Some(sound)));
+        ctx.memory_mut(|m| m.data.insert_temp(pod_snooze_id(), sound));
     }
     ctx.request_repaint();
 }
 
-pub fn snooze_id() -> egui::Id {
-    egui::Id::new("mpt.pomo.sound_snooze")
+pub fn snooze_until(ctx: egui::Context, sound: AlarmSound) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(9 * 60));
+        if ctx.memory_mut(|m| m.data.get_temp::<AlarmSound>(pod_snooze_id())) == Some(sound) {
+            preview(sound, ctx);
+        }
+    });
 }
 
+#[allow(deprecated)]
 pub fn pod_snooze_id() -> egui::Id {
     egui::Id::new("mpt.pomo.pod_snooze")
 }
@@ -303,9 +313,9 @@ fn play_sound(sound: AlarmSound) {
     // PlaySoundW accepts an in-memory WAV when SND_MEMORY is set. `arc_ptr`
     // keeps the immutable buffer alive for the async playback duration. The
     // buffer lives for the process, so Stop/replace cannot free playing memory.
-    let arc_ptr = std::sync::Arc::into_raw(bytes) as usize;
-    // Never drop this handle here: it is retained until process exit, avoiding
-    // an unload race with winmm's async reader.
+    let arc_ptr = std::sync::Arc::into_raw(bytes) as *const u8 as usize;
+    // The cached Arc owns the audio; keeping the extra strong reference for
+    // the process lifetime avoids winmm reading freed memory asynchronously.
     const SND_ASYNC: u32 = 0x0001;
     const SND_NODEFAULT: u32 = 0x0002;
     const SND_MEMORY: u32 = 0x0004;

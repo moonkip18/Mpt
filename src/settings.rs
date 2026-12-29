@@ -44,7 +44,7 @@ pub struct SettingsState {
     pub google_via_proxy: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TimerMode {
     Stopwatch,
     Pomodoro,

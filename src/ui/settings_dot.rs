@@ -4,23 +4,19 @@
 //! rest of Mpt. The compact view opens with the settings you actually change:
 //! timer, focus chimes, and the proxy. Study-day options stay one click away.
 
-use std::sync::Arc;
-use std::sync::Mutex;
-
 use eframe::egui::{
     self, Align2, Color32, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, Window,
 };
 
 use crate::alarm;
-use crate::network::{test_connection, test_profile, ProxyCheckState, SocksRoute};
-use crate::offline_sync::OfflineCmd;
+use crate::network::{test_connection, test_profile, SocksRoute};
 use crate::settings::{AlarmSound, SettingsState, TimerMode, BREAK_MINUTES, FOCUS_MINUTES};
 use crate::theme::colors::*;
 use crate::theme::fonts;
 use crate::timer::TimerCmd;
 use crate::MptApp;
 
-use super::{caps_job, caps_lift, font, mix, spinner};
+use super::{font, mix, spinner};
 
 #[allow(deprecated)]
 fn sid(name: impl std::hash::Hash + std::fmt::Debug) -> Id {
@@ -112,7 +108,7 @@ impl SettingsDraft {
 pub fn pump_proxy_check(app: &mut MptApp, ctx: &egui::Context) {
     if !app.settings_open { return; }
     if !app.settings_draft.advanced { return; }
-    let mut state = app.proxy_test.lock().unwrap_or_else(|e| e.into_inner());
+    let state = app.proxy_test.lock().unwrap_or_else(|e| e.into_inner());
     if state.is_testing() { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
 }
 
@@ -363,9 +359,8 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     }
 
     ui.add_space(8.0);
-    let fields_y = ui.cursor().top();
-    ui.painter().text(Pos2::new(fields.min.x + 183.0, fields.min.y + 27.0), Align2::LEFT_CENTER, "minutes", font(10.0, fonts::UI), INK_FAINT);
-    let (fields, _) = ui.allocate_exact_size(Vec2::new(SHEET_W, 47.0), Sense::hover());
+    let (fields, _) = ui.allocate_exact_size(Vec2::new(SHEET_W, 48.0), Sense::hover());
+    ui.painter().text(Pos2::new(fields.min.x + 183.0, fields.min.y + 29.0), Align2::LEFT_CENTER, "minutes", font(10.0, fonts::UI), INK_FAINT);
     for (i, (label, value, hint, is_focus, id)) in [
         ("FOCUS", &mut app.settings_draft.focus, "1–360", true, sid("mpt.settings.focus")),
         ("REST", &mut app.settings_draft.pause, "1–180", false, sid("mpt.settings.pause")),
@@ -394,8 +389,8 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     });
     ui.add_space(5.0);
 
-    let sound_on = app.settings.alarm_sound_enabled;
-    let note_on = app.settings.alarm_notification_enabled;
+    let sound_on = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).alarm_sound_enabled;
+    let note_on = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).alarm_notification_enabled;
     let cues_y = ui.cursor().top();
     let (cues, _) = ui.allocate_exact_size(Vec2::new(SHEET_W, 28.0), Sense::hover());
     let left_cue = Rect::from_min_size(Pos2::new(cues.min.x, cues.min.y + 2.0), Vec2::new(97.0, 24.0));
@@ -411,10 +406,8 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     }
 
     let wiring = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let sound_on = wiring.alarm_sound_enabled;
-    let note_on = wiring.alarm_notification_enabled;
-    let palette_on = sound_on;
     ui.add_space(4.0);
+    let palette_on = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).alarm_sound_enabled;
     let sounds_w = 163.0;
     let (picker, picker_resp) = ui.allocate_exact_size(Vec2::new(sounds_w, 27.0), Sense::click());
     let pick_hover = ui.ctx().animate_bool_with_time(sid("mpt.settings.palette.trigger"), picker_resp.hovered() && palette_on, 0.12);
@@ -447,8 +440,11 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     if preview_resp.clicked() || sound_changed {
         if palette_on { alarm::preview(pick, ui.ctx().clone()); }
     }
-    if wiring != app.settings {
-        let edited = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let edited = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if edited.alarm_sound != wiring.alarm_sound
+        || edited.alarm_sound_enabled != wiring.alarm_sound_enabled
+        || edited.alarm_notification_enabled != wiring.alarm_notification_enabled
+    {
         app.settings.alarm_sound = edited.alarm_sound;
         app.settings.alarm_sound_enabled = edited.alarm_sound_enabled;
         app.settings.alarm_notification_enabled = edited.alarm_notification_enabled;
@@ -468,9 +464,6 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     row_label(ui, Rect::from_min_size(Pos2::new(0.0, row), Vec2::new(150.0, 24.0)), "YPT proxy · SOCKS5", true);
     let proxy_toggle = Rect::from_min_size(Pos2::new(0.0, row), Vec2::new(SHEET_W, 24.0));
     changed_proxy = smooth_switch(ui, proxy_toggle, sid("mpt.settings.proxy"), changed_proxy, true);
-    // Read the on/off switch after its click so fields are in their active style
-    // immediately. Proxy address edits apply on blur; tests only use the route
-    // preview without temporarily creating a Windows routing rule.
     let addr_on = changed_proxy;
     ui.add_space(SMALL_ROW + 2.0);
     let host = Rect::from_min_size(Pos2::new(0.0, ui.cursor().top()), Vec2::new(177.0, 29.0));
@@ -634,7 +627,7 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     next_draft.refresh_token(&app.settings);
     let draft_changed = next_draft.draft_token != app.settings_draft.draft_token
         || next_draft.error != app.settings_draft.error;
-    *app.settings_draft = next_draft;
+    app.settings_draft = next_draft;
     if draft_changed {
         app.proxy_test.lock().unwrap_or_else(|e| e.into_inner()).invalidate_if_changed(&app.settings_draft.draft_token);
     }
@@ -801,7 +794,7 @@ pub fn popover(app: &mut MptApp, ctx: &egui::Context) {
     if ctx.input(|i| i.key_pressed(Key::Escape)) { close = true; }
     if close {
         app.alarm_palette_open = false;
-        *app.settings_draft = SettingsDraft::from_settings(&app.settings);
+        app.settings_draft = SettingsDraft::from_settings(&app.settings);
         app.proxy_test.lock().unwrap_or_else(|e| e.into_inner()).clear_result();
         app.settings_open = false;
         // No sound follows the sheet out; a running Pod will chime independently.
