@@ -12,11 +12,12 @@ use chrono::{DateTime, Local};
 use serde_json::Value;
 
 use crate::daily_stats::DailyStats;
+use crate::alarm;
 use crate::localization::tr_msg;
 use crate::models::SubjectModel;
 use crate::repositories::offline_sync::OfflineSyncRepository;
 use crate::repositories::timer::{TimerApi, TimerStartResult};
-use crate::settings::SettingsState;
+use crate::settings::{SettingsState, TimerMode};
 use crate::state::{Shared, TimerState};
 use crate::timer_session_store::{TimerSessionSnapshot, TimerSessionStore};
 use crate::utils::study_date::get_study_date_string;
@@ -28,8 +29,15 @@ const START_EMPTY_NOTICE: &str =
 #[derive(Debug)]
 pub enum TimerCmd {
     Start,
+    /// Pomodoro never pauses; Start from paused Stopwatch still resumes.
     Pause,
     Stop,
+    EndFocus,
+    EndBreak,
+    /// Local snapshot handshake when closing during a break (no YPT call).
+    StepOutForBreak,
+    DismissChime,
+    ApplyTimerSettings(SettingsState),
     SelectSubject(i64),
     CreateSubject(String),
     RefreshStats,
@@ -39,11 +47,20 @@ pub enum TimerCmd {
     Shutdown,
 }
 
+/// Clear only transient state; the snapshot written by this teardown is
+/// restored under the next account at its original elapsed mark.
 pub struct TimerDeps {
     pub timer: Arc<dyn TimerApi>,
     pub subjects: Arc<dyn crate::repositories::subject::SubjectsApi>,
     pub offline: Arc<OfflineSyncRepository>,
     pub session_store: Arc<Mutex<crate::store::Store>>,
+    /// Tests leave this None: no sound, notifications, or repaint context.
+    pub wake: Option<AlarmWake>,
+}
+
+pub struct AlarmWake {
+    pub ctx: egui::Context,
+    pub settings: Arc<Mutex<SettingsState>>,
 }
 
 /// Spawn the timer worker; returns the command sender for the UI.
@@ -71,6 +88,11 @@ struct TimerController {
     tx: Sender<TimerCmd>,
     syncing: bool,
     booted: bool,
+    /// The ceiling of the current Pod is committed once. Retries never resend it.
+    overrun_posted: bool,
+    /// The app was closed past the end of a focus block. Signal on boot, but
+    /// never extend its study entry to the later relaunch time.
+    completed_offline: bool,
 }
 
 impl TimerController {
@@ -89,11 +111,20 @@ impl TimerController {
             tx,
             syncing: false,
             booted: false,
+            overrun_posted: false,
+            completed_offline: false,
         }
     }
 
     fn now(&self) -> DateTime<Local> {
         (self.clock)()
+    }
+
+    fn live_timer_defaults(&self) -> SettingsState {
+        if let Some(live) = self.deps.wake.as_ref().and_then(|wake| wake.settings.try_lock().ok().map(|s| s.clone())) {
+            return live;
+        }
+        SettingsState::from_store(&self.deps.session_store.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn study_date(&self) -> String {
@@ -112,6 +143,10 @@ impl TimerController {
         self.refresh_stats();
         if let Some(snapshot) = TimerSessionStore::load(&self.deps.session_store) {
             if !self.restore(snapshot) {
+                if self.completed_offline {
+                    self.completed_offline = false;
+                    self.ring_alarm();
+                }
                 self.probe_remote_activity();
             }
         } else {
@@ -133,6 +168,25 @@ impl TimerController {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
             self.tick();
+            // A Pod has an exact deadline; wait on it or the next background
+            // poll instead of burning a frame-rate wakeup on this worker. The
+            // worker also resolves a failed post so the shared clock can't
+            // remain stuck at a frozen target while the alarm sounds.
+            if let Some(delay) = self.pomodoro_wake_delay().or_else(|| self.wake_signal_delay()) {
+                let now = Instant::now();
+                let wait = delay.min(next_stats.saturating_duration_since(now))
+                    .min(next_day.saturating_duration_since(now))
+                    .min(next_remote.saturating_duration_since(now))
+                    .min(StdDuration::from_millis(200));
+                match rx.recv_timeout(wait) {
+                    Ok(TimerCmd::Shutdown) => break,
+                    Ok(cmd) => self.handle(cmd),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                self.tick();
+                self.persist_pending_focus();
+            }
             let now = Instant::now();
             // Server truth is polled, never inferred from clock drift.
             if now >= next_stats {
@@ -166,10 +220,95 @@ impl TimerController {
 
     /// Port of `_tick`: folds the live segment (or rest) into the elapsed
     /// counters so the shared state the UI reads always matches the clock.
-    fn tick(&self) {
+    fn tick(&mut self) {
+        self.tick_at(self.now());
+    }
+
+    /// Called only after restore or timer commands; deliberately not from the
+    /// background loop, because it must not resurrect an entry the user stopped.
+    fn persist_pending_focus(&mut self) {
+        let pending = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let t = &guard.timer;
+            t.is_pomodoro() && t.is_running && !t.busy && t.has_session()
+        };
+        if pending {
+            self.save_snapshot();
+        }
+    }
+
+    fn wake_signal_delay(&self) -> Option<StdDuration> {
         let now = self.now();
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = &mut guard.timer;
+        if !t.is_pomodoro() || t.busy {
+            return None;
+        }
+        if t.is_running {
+            if t.session_elapsed_ms < t.focus_target_ms {
+                return None;
+            }
+            if self.overrun_posted {
+                return None;
+            }
+            // A late wakeup may have happened after the boot sync. Retry
+            // through the offline queue; the start + subject guard keeps the
+            // retry idempotent if the first response was lost.
+            Some(StdDuration::from_millis(250))
+        } else {
+            t.is_resting.then_some(StdDuration::from_millis(250))
+        }
+    }
+
+    fn tick_at(&mut self, now: DateTime<Local>) {
+        let (mode, running, resting) = {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let t = &mut guard.timer;
+            let (mode, running, resting) = (t.mode, t.is_running, t.is_resting);
+            if mode != TimerMode::Pomodoro {
+                self.tick_stopwatch(t, now);
+                return;
+            }
+            let delta = if running {
+                t.segment_start_at.map(|s| (now - s).num_milliseconds()).unwrap_or(-1)
+            } else if resting {
+                t.rest_start_at.map(|s| (now - s).num_milliseconds()).unwrap_or(-1)
+            } else {
+                -1
+            };
+            if delta < 0 {
+                return;
+            }
+            if running {
+                let raw = t.accumulated_ms + delta;
+                if raw < t.focus_target_ms {
+                    t.session_elapsed_ms = raw;
+                    t.focus_ceiling_ms = t.focus_target_ms;
+                    return;
+                }
+                // Commit only up to the ceiling. Keep the segment anchor so
+                // completion uses the exact scheduled end, not the wake time.
+                t.session_elapsed_ms = raw.min(t.focus_target_ms);
+            } else if resting {
+                let raw = t.accumulated_rest_ms + delta;
+                if raw < t.break_target_ms {
+                    t.session_rest_ms = raw;
+                    return;
+                }
+                t.session_rest_ms = t.break_target_ms;
+            } else {
+                return;
+            }
+            (mode, running, resting)
+        };
+        if mode == TimerMode::Pomodoro && running && !resting {
+            self.complete_focus(true);
+        } else if mode == TimerMode::Pomodoro && resting {
+            self.finish_break(false);
+        }
+    }
+
+    fn tick_stopwatch(&self, t: &mut TimerState, now: DateTime<Local>) {
         if t.is_resting {
             if let Some(rest_start) = t.rest_start_at {
                 let delta = (now - rest_start).num_milliseconds();
@@ -190,11 +329,33 @@ impl TimerController {
         t.session_elapsed_ms = t.accumulated_ms + delta;
     }
 
+    fn ring_alarm(&self) {
+        let Some(wake) = &self.deps.wake else { return; };
+        let settings = self.settings.clone();
+        let subject = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.current_subject.as_ref().map(|s| s.title.clone());
+        alarm::focus_complete(
+            settings.alarm_sound,
+            settings.alarm_sound_enabled,
+            settings.alarm_notification_enabled,
+            wake.ctx.clone(),
+            subject,
+            settings.break_minutes,
+        );
+    }
+
     fn handle(&mut self, cmd: TimerCmd) {
         match cmd {
+            TimerCmd::StepOutForBreak => {
+                // Window close: leave the local break on disk directly. Do not
+                // clear the snapshot or make another stop request.
+                self.save_snapshot();
+            }
             TimerCmd::Start => self.start(),
             TimerCmd::Pause => self.pause(),
             TimerCmd::Stop => self.stop(),
+            TimerCmd::EndFocus => self.complete_focus(false),
+            TimerCmd::EndBreak => self.finish_break(true),
+            TimerCmd::DismissChime => alarm::stop(),
             TimerCmd::SelectSubject(id) => self.select_subject(id),
             TimerCmd::CreateSubject(title) => self.create_subject(title),
             TimerCmd::RefreshStats => {
@@ -203,6 +364,7 @@ impl TimerController {
             TimerCmd::ApplySettings { day_reset_hour, language, timezone } => {
                 self.apply_settings(day_reset_hour, language, timezone)
             }
+            TimerCmd::ApplyTimerSettings(next) => self.apply_engine_settings(next),
             TimerCmd::ClearNotice => self.with_state(|s| s.clear_notice()),
             TimerCmd::ProbeRemote => self.probe_remote_activity(),
             TimerCmd::Shutdown => {}
@@ -221,7 +383,8 @@ impl TimerController {
         // A subject must exist on YPT (the phone reads the same list), so
         // creation is skipped entirely while offline — there is no honest
         // local fallback for it.
-        if self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline() {
+        let use_offline = self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline();
+        if use_offline {
             self.with_state(|t| {
                 t.notice = Some("Subjects need the internet. Turn off offline mode, then add it.".into())
             });
@@ -378,6 +541,9 @@ impl TimerController {
             self.clear_snapshot();
             return false;
         }
+        if snapshot.mode() == TimerMode::Pomodoro {
+            return self.restore_pomodoro(&snapshot);
+        }
         let subject = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             Self::find_subject(&guard.timer.subjects, snapshot.subject_id, &snapshot.subject_title)
@@ -455,6 +621,9 @@ impl TimerController {
             },
             session_rest_ms: t.session_rest_ms,
             saved_at: self.now().timestamp_millis(),
+            mode: Some(t.mode),
+            focus_target_ms: (t.mode == TimerMode::Pomodoro).then_some(t.focus_target_ms),
+            break_target_ms: (t.mode == TimerMode::Pomodoro).then_some(t.break_target_ms),
         };
         drop(guard);
         TimerSessionStore::save(&self.deps.session_store, &snapshot);
@@ -466,29 +635,42 @@ impl TimerController {
 
     fn start(&mut self) {
         {
-            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if guard.timer.is_running || guard.timer.busy {
                 return;
             }
             if guard.timer.current_subject.is_none() {
                 return;
             }
+            if guard.timer.is_pomodoro() && guard.timer.is_resting {
+                return;
+            }
+            if guard.timer.is_pomodoro() && guard.timer.session_elapsed_ms > 0 {
+                // An idle clock shows a Ready Pod; a previously aborted Pod
+                // must first be closed through Stop so it can't reuse its old target.
+                return;
+            }
+            if !guard.timer.is_pomodoro()
+                && guard.timer.session_elapsed_ms == 0
+                && self.live_timer_defaults().timer_mode == TimerMode::Pomodoro
+            {
+                // Ready Stopwatch uses Stopwatch even when the next-start
+                // default was changed while it was idle. It cannot silently
+                // turn into a countdown; a live/paused Stopwatch is resumed.
+                return;
+            }
+            // Reserve the start before the network call. A double click must
+            // not post two starts (YPT start can block for the full timeout).
+            guard.timer.busy = true;
         }
         let now = self.now();
         let was_resting = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.is_resting;
-
-        if was_resting {
-            self.post_rest(now);
-        }
-
-        self.with_state(|s| {
-            s.busy = true;
-            s.notice = None;
-        });
-
         let (subject_title, subject_id) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            let subject = guard.timer.current_subject.clone().unwrap();
+            let Some(subject) = guard.timer.current_subject.clone() else {
+                self.with_state(|t| t.busy = false);
+                return;
+            };
             (subject.title, subject.id)
         };
 
@@ -496,6 +678,10 @@ impl TimerController {
         // starts locally and the stop is queued with its real times. Otherwise
         // mirrors `.timeout(8s, onTimeout: (ok:false, message:null))`: a
         // timeout yields no notice, an explicit refusal surfaces the message.
+        let should_rest = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.is_resting && !self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.is_pomodoro();
+        if should_rest {
+            self.post_rest(now);
+        }
         let offline = self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline();
         let failure: Option<String> = if offline {
             None
@@ -512,7 +698,20 @@ impl TimerController {
 
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = &mut guard.timer;
-        let session_elapsed = t.session_elapsed_ms;
+        let idle = t.is_pomodoro() && !t.is_resting && t.session_elapsed_ms == 0 && !t.is_running;
+        if t.is_pomodoro() || (idle && self.live_timer_defaults().timer_mode == TimerMode::Pomodoro) {
+            // Latch the current saved defaults exactly once for a new focus.
+            let latest = self.live_timer_defaults();
+            t.mode = TimerMode::Pomodoro;
+            t.focus_target_ms = latest.focus_minutes.clamp(1, 360) * 60_000;
+            t.break_target_ms = latest.break_minutes.clamp(1, 180) * 60_000;
+            self.settings.timer_mode = TimerMode::Pomodoro;
+            self.settings.focus_minutes = latest.focus_minutes;
+            self.settings.break_minutes = latest.break_minutes;
+        }
+        t.focus_ceiling_ms = if t.is_pomodoro() { t.focus_target_ms } else { 0 };
+        self.overrun_posted = false;
+        let session_elapsed = if t.is_pomodoro() && !was_resting { 0 } else { t.session_elapsed_ms };
         t.accumulated_rest_ms = 0;
         t.busy = false;
         t.is_running = true;
@@ -524,13 +723,11 @@ impl TimerController {
         t.segment_base_ms = session_elapsed;
         // A session of our own means this device is the active one.
         t.remote_active = false;
-        t.notice = failure.map(|f| {
-            if f.is_empty() {
-                START_EMPTY_NOTICE.to_string()
-            } else {
-                format!("YPT: {f}")
-            }
-        });
+        t.notice = match failure {
+            Some(f) if f.is_empty() => Some(START_EMPTY_NOTICE.to_string()),
+            Some(f) => Some(format!("YPT: {f}")),
+            None => None,
+        };
         drop(guard);
         self.save_snapshot();
     }
@@ -538,7 +735,7 @@ impl TimerController {
     fn pause(&mut self) {
         {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.timer.is_running || guard.timer.busy {
+            if !guard.timer.is_running || guard.timer.busy || guard.timer.is_pomodoro() {
                 return;
             }
         }
@@ -563,20 +760,45 @@ impl TimerController {
     }
 
     fn stop(&mut self) {
-        {
-            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.timer.busy {
+        let (running, resting, mode, target) = {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let t = &mut guard.timer;
+            if t.busy {
                 return;
             }
+            if t.is_pomodoro() && t.is_resting && t.break_target_ms == 0 {
+                t.is_resting = false;
+                t.rest_start_at = None;
+                t.session_rest_ms = 0;
+                t.accumulated_rest_ms = 0;
+                t.notice = None;
+                return;
+            }
+            (t.is_running, t.is_resting, t.mode, t.focus_target_ms)
+        };
+        if mode == TimerMode::Pomodoro && resting {
+            let target = self.settings.break_minutes.clamp(1, 180) * 60_000;
+            self.dismiss_pod(target);
+            return;
+        }
+        if mode == TimerMode::Pomodoro && !running {
+            return;
         }
         self.with_state(|s| s.busy = true);
-        let (running, resting) = {
-            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.timer.is_running, guard.timer.is_resting)
-        };
+        alarm::stop();
         if running {
+            let (pod, elapsed) = {
+                let t = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.clone();
+                (t.is_pomodoro(), t.session_elapsed_ms)
+            };
+            if pod && elapsed + 1000 >= target {
+                // If the deadline passed but nobody ticked, finish the block
+                // at its ceiling, not at the later Stop click and not twice.
+                self.complete_focus(true);
+                return;
+            }
             self.sync_segment();
-        } else if resting {
+        } else if resting && mode != TimerMode::Pomodoro {
             self.post_rest(self.now());
         }
 
@@ -594,9 +816,211 @@ impl TimerController {
         t.last_synced_ms = 0;
         t.segment_base_ms = 0;
         t.remote_active = false;
+        t.focus_ceiling_ms = 0;
+        // Stop returns to Ready. If settings were changed while this block ran,
+        // apply those edits now, not when the next pod starts.
+        t.mode = self.settings.timer_mode;
+        t.focus_target_ms = self.settings.focus_minutes * 60_000;
+        t.break_target_ms = self.settings.break_minutes * 60_000;
         drop(guard);
         self.clear_snapshot();
         self.refresh_stats();
+    }
+
+    /// Persisted clock restart for a Pod. A remembered break never asks YPT to
+    /// save study time. A remembered focus is saved once, at its original end.
+    fn restore_pomodoro(&self, snapshot: &TimerSessionSnapshot) -> bool {
+        let subject = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            Self::find_subject(&guard.timer.subjects, snapshot.subject_id, &snapshot.subject_title)
+                .or_else(|| guard.timer.current_subject.clone())
+        };
+        let focus_target = snapshot.focus_target_ms().clamp(1 * 60_000, 360 * 60_000);
+        let break_target = snapshot.break_target_ms().clamp(1 * 60_000, 180 * 60_000);
+        let now = self.now();
+        if snapshot.is_resting {
+            let start = snapshot.rest_start();
+            let elapsed = start.map(|s| {
+                let delta = (now - s).num_milliseconds().max(0);
+                (snapshot.session_rest_ms.saturating_add(delta)).min(break_target)
+            }).unwrap_or(0);
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let t = &mut guard.timer;
+            t.mode = TimerMode::Pomodoro;
+            t.is_running = false;
+            t.is_resting = elapsed < break_target && start.is_some();
+            t.rest_start_at = if t.is_resting { start } else { None };
+            t.accumulated_rest_ms = snapshot.session_rest_ms.max(0);
+            t.session_rest_ms = elapsed;
+            t.focus_target_ms = focus_target;
+            t.break_target_ms = break_target;
+            t.focus_ceiling_ms = 0;
+            if let Some(subject) = subject { t.current_subject = Some(subject); }
+            drop(guard);
+            if !self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.is_resting {
+                self.clear_snapshot();
+            }
+            return self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.is_resting
+                || subject.is_some();
+        }
+        let Some(start) = snapshot.segment_start() else {
+            self.clear_snapshot();
+            return false;
+        };
+        let elapsed = snapshot.accumulated_ms.max(0)
+            .saturating_add((now - start).num_milliseconds().max(0));
+        if elapsed < focus_target {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let t = &mut guard.timer;
+            t.mode = TimerMode::Pomodoro;
+            t.is_running = true;
+            t.is_resting = false;
+            t.segment_start_at = Some(start);
+            t.accumulated_ms = snapshot.accumulated_ms.max(0);
+            t.segment_base_ms = snapshot.accumulated_ms.max(0);
+            t.last_synced_ms = snapshot.accumulated_ms.max(0);
+            t.session_elapsed_ms = elapsed;
+            t.focus_target_ms = focus_target;
+            t.break_target_ms = break_target;
+            t.focus_ceiling_ms = focus_target;
+            if let Some(subject) = subject { t.current_subject = Some(subject); }
+            return true;
+        }
+        // Do not resume a late counted segment. Post only the unsynced slice
+        // up to the focus deadline (no time for the time spent closed), then
+        // leave a permanent snapshot of the still-relevant break.
+        let end = start + chrono::Duration::milliseconds(focus_target);
+        if let Some(subject) = subject {
+            let unsynced = focus_target.saturating_sub(snapshot.accumulated_ms.max(0));
+            if unsynced > 0 {
+                if self.shared.lock().unwrap_or_else(|e| e.into_inner()).offline.wants_offline() {
+                    self.deps.offline.enqueue_session(subject.id, &subject.title, start, end, unsynced);
+                    self.with_state(|t| t.notice = Some(OFFLINE_NOTICE.to_string()));
+                } else {
+                    match self.deps.timer.stop_study(&subject.title, subject.id, end, unsynced, start) {
+                        Ok(Some(_)) => { self.refresh_stats(); }
+                        _ => {
+                            self.deps.offline.enqueue_session(subject.id, &subject.title, start, end, unsynced);
+                            self.with_state(|t| t.notice = Some(OFFLINE_NOTICE.to_string()));
+                        }
+                    }
+                }
+            }
+            let break_end = end + chrono::Duration::milliseconds(break_target);
+            if now < break_end {
+                let saved = TimerSessionSnapshot {
+                    subject_id: subject.id,
+                    subject_title: subject.title.clone(),
+                    segment_start_at: None,
+                    accumulated_ms: 0,
+                    is_resting: true,
+                    rest_start_at: Some(end.timestamp_millis()),
+                    session_rest_ms: 0,
+                    saved_at: now.timestamp_millis(),
+                    mode: Some(TimerMode::Pomodoro),
+                    focus_target_ms: Some(focus_target),
+                    break_target_ms: Some(break_target),
+                };
+                TimerSessionStore::save(&self.deps.session_store, &saved);
+                let restored = self.restore_pomodoro(&saved);
+                self.completed_offline = restored;
+                return true;
+            }
+        }
+        self.clear_snapshot();
+        false
+    }
+
+    /// Leave focus in either direction. Natural completion snaps to the target,
+    /// never to a late polling wakeup; an early finish saves the actual span.
+    fn complete_focus(&mut self, natural: bool) {
+        {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.timer.is_pomodoro() || !guard.timer.is_running || guard.timer.busy {
+                return;
+            }
+        }
+        self.with_state(|s| s.busy = true);
+        let now = self.now();
+        let target = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.focus_target_ms;
+        let end = if natural {
+            self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.segment_start_at
+                .map(|s| s + chrono::Duration::milliseconds(target))
+                .unwrap_or(now)
+        } else {
+            now
+        };
+        self.sync_at(end, natural && !self.overrun_posted);
+        let rest_target = self.settings.break_minutes.clamp(1, 180) * 60_000;
+        let next_mode = self.settings.timer_mode;
+        let focus_default = self.settings.focus_minutes.clamp(1, 360) * 60_000;
+        let rest_default = self.settings.break_minutes.clamp(1, 180) * 60_000;
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let t = &mut guard.timer;
+        t.busy = false;
+        t.is_running = false;
+        t.is_resting = true;
+        t.segment_start_at = None;
+        t.rest_start_at = Some(now);
+        t.accumulated_rest_ms = 0;
+        t.session_rest_ms = 0;
+        t.break_target_ms = rest_target;
+        t.accumulated_ms = 0;
+        t.segment_base_ms = 0;
+        t.last_synced_ms = 0;
+        t.remote_active = false;
+        drop(guard);
+        self.save_snapshot();
+        self.refresh_stats();
+        if natural {
+            self.ring_alarm();
+        }
+        // Edits made while this block ran take effect only after the break.
+        self.with_state(|t| {
+            t.focus_target_ms = focus_default;
+            t.break_target_ms = rest_default;
+            if t.mode == TimerMode::Pomodoro { t.mode = next_mode; }
+        });
+    }
+
+    /// A Pomodoro break is local; it is never sent as YPT study or rest time.
+    fn finish_break(&mut self, early: bool) {
+        if let Some(wake) = &self.deps.wake {
+            wake.ctx.memory_mut(|m| m.data.remove_temp::<bool>(alarm::pod_snooze_id()));
+        }
+        let target = self.settings.break_minutes.clamp(1, 180) * 60_000;
+        self.dismiss_pod(target);
+        if early {
+            self.with_state(|t| t.notice = Some("Break ended early. Ready for another focus block.".into()));
+        }
+    }
+
+    /// The only way a break ends, whether by clock, user Skip, window close or
+    /// sign-out. Keeping the original `focus_target_ms` matters for a break
+    /// restored after sign-out: its focus entry is already resolved at the ceiling.
+    fn dismiss_pod(&mut self, break_target_ms: i64) {
+        let can_finish = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.timer.is_pomodoro() && guard.timer.is_resting && !guard.timer.busy
+        };
+        if !can_finish { return; }
+        alarm::stop();
+        let mode = self.settings.timer_mode;
+        let focus_ms = self.settings.focus_minutes.clamp(1, 360) * 60_000;
+        self.with_state(|t| {
+            t.is_running = false;
+            t.is_resting = false;
+            t.rest_start_at = None;
+            t.session_rest_ms = 0;
+            t.accumulated_rest_ms = 0;
+            t.remote_active = false;
+            t.mode = mode;
+            t.focus_target_ms = focus_ms;
+            t.break_target_ms = break_target_ms;
+            t.focus_ceiling_ms = 0;
+        });
+        self.overrun_posted = false;
+        self.clear_snapshot();
     }
 
     fn computed_elapsed(t: &TimerState, now: DateTime<Local>) -> i64 {
@@ -615,10 +1039,14 @@ impl TimerController {
     /// is queued and marked "known" locally, so the queue is the single owner of
     /// that time and the UI never counts it twice.
     fn sync_segment(&mut self) {
+        self.sync_at(self.now(), false);
+    }
+
+
+    fn sync_at(&mut self, now: DateTime<Local>, force_full: bool) {
         if self.syncing {
             return;
         }
-        let now = self.now();
         let (start, elapsed, segment_ms, subject) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let t = &guard.timer;
@@ -630,11 +1058,24 @@ impl TimerController {
                 Some(s) => s,
                 None => return,
             };
-            let elapsed = Self::computed_elapsed(t, now);
-            let segment_ms = elapsed - t.segment_base_ms;
+            // Count the last slice even if it is zero: acknowledge that the
+            // whole prepared target has been accounted for. Never send past it.
+            let elapsed = if force_full {
+                t.focus_ceiling_ms
+            } else {
+                Self::computed_elapsed(t, now).min(t.focus_ceiling_ms)
+            };
+            let segment_ms = if force_full {
+                (elapsed - t.segment_base_ms).max(0)
+            } else {
+                elapsed - t.segment_base_ms
+            };
             (start, elapsed, segment_ms, subject)
         };
         if segment_ms <= 0 {
+            if force_full {
+                self.with_state(|t| t.last_synced_ms = elapsed);
+            }
             return;
         }
 
@@ -652,6 +1093,9 @@ impl TimerController {
             );
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.timer.last_synced_ms = elapsed;
+            if force_full {
+                self.overrun_posted = true;
+            }
             return;
         }
 
@@ -686,6 +1130,9 @@ impl TimerController {
                 self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.last_synced_ms = elapsed;
                 self.with_state(|s| s.notice = Some(OFFLINE_NOTICE.to_string()));
             }
+        }
+        if force_full {
+            self.overrun_posted = true;
         }
     }
 
@@ -736,6 +1183,38 @@ impl TimerController {
         }
         let current = self.study_date();
         self.with_state(|s| s.last_study_date = current);
+    }
+
+    fn apply_engine_settings(&mut self, next: SettingsState) {
+        self.settings = next;
+        let (idle, active_mode, active_focus, active_break) = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let t = &guard.timer;
+            (!t.is_running && !t.is_resting && t.session_elapsed_ms == 0 && !t.busy,
+             t.mode, t.focus_target_ms, t.break_target_ms)
+        };
+        let focus = self.settings.focus_minutes.clamp(1, 360) * 60_000;
+        let pause = self.settings.break_minutes.clamp(1, 180) * 60_000;
+        let mode = self.settings.timer_mode;
+        self.with_state(|t| {
+            if t.is_pomodoro() {
+                t.focus_target_ms = active_focus;
+                t.break_target_ms = active_break;
+                // Mode or durations edited during a running block take effect
+                // on the next transition, never mid-block.
+                if idle {
+                    t.mode = mode;
+                    t.focus_target_ms = focus;
+                    t.break_target_ms = pause;
+                    t.focus_ceiling_ms = 0;
+                }
+            } else if idle {
+                t.mode = mode;
+                t.focus_target_ms = focus;
+                t.break_target_ms = pause;
+                t.focus_ceiling_ms = 0;
+            }
+        });
     }
 }
 
@@ -817,6 +1296,7 @@ mod tests {
             subjects: Arc::new(FakeSubjectsApi),
             offline: Arc::new(OfflineSyncRepository::new(api, store.clone())),
             session_store: store,
+            wake: None,
         });
         let (tx, _rx) = std::sync::mpsc::channel();
         let ctrl = TimerController::new(

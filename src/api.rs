@@ -3,9 +3,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+
 use serde_json::Value;
 
 use crate::constants::{BASE_URL, JWT_PREFIX, USER_AGENT};
+use crate::network::{client_for, classify_failure, Profile, Route, SocksRoute};
+use crate::settings::SettingsState;
 use crate::store::Store;
 
 pub const KEY_JWT_TOKEN: &str = "jwt_token";
@@ -61,7 +64,10 @@ pub struct ApiResponse {
 }
 
 pub struct ApiClient {
-    client: reqwest::blocking::Client,
+    /// Kept beside the route: when settings change the next request swaps the
+    /// whole client (and its pool), never mutates routing of an existing request.
+    route: Mutex<Option<Route>>,
+    client: Mutex<Option<reqwest::blocking::Client>>,
     base_url: String,
     store: Arc<Mutex<Store>>,
 }
@@ -72,16 +78,64 @@ impl ApiClient {
     }
 
     pub fn with_base_url(store: Arc<Mutex<Store>>, base_url: &str) -> Self {
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
-        Self {
-            client,
+        let client = Self {
+            route: Mutex::new(None),
+            client: Mutex::new(None),
             base_url: base_url.trim_end_matches('/').to_string(),
             store,
+        };
+        client.prepare();
+        client
+    }
+
+    /// The live saved YPT route, read only when selecting/recycling a pool.
+    pub fn selected_route(&self) -> Option<SocksRoute> {
+        let settings = SettingsState::from_store(&self.store.lock().ok()?);
+        settings.configured_proxy_route()
+    }
+
+    /// Read the current saved route and keep the current pooled client if the
+    /// selection is unchanged. A switch/port/host change updates every profile
+    /// on its next request, including the already-running timer/group threads.
+    pub fn prepare(&self) -> Option<SocksRoute> {
+        let socks = self.selected_route();
+        let wanted = Route { profile: Profile::Ypt, socks };
+        let mut route = self.route.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        if route.as_ref() == Some(&wanted) && slot.is_some() {
+            return wanted.socks;
         }
+        // Force closure of the previous pool (it may still hold a healthy old
+        // route). If the new route cannot be built, drop the stale client too:
+        // remote traffic must not silently continue via the old connection.
+        let old = slot.take();
+        *route = Some(wanted.clone());
+        drop(route);
+        drop(slot);
+        drop(old);
+        match client_for(&wanted.profile, wanted.socks.as_ref()) {
+            Ok(client) => {
+                *self.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
+            }
+            Err(_) => {
+                // Do not silently fall back on bare Client::new(); callers get a
+                // typed network error instead of sending via an unintended path.
+                self.route.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
+        wanted.socks
+    }
+
+    fn current_client(&self) -> Result<reqwest::blocking::Client, ApiError> {
+        let socks = self.prepare();
+        self.client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| ApiError::Network(match socks {
+                Some(route) => format!("Could not set up SOCKS5 {}. Check the host and port.", route.authority()),
+                None => "Could not initialize the HTTP client.".into(),
+            }))
     }
 
     fn resolve_url(&self, path: &str, absolute_base: Option<&str>) -> String {
@@ -110,8 +164,13 @@ impl ApiClient {
         self.token().map(|t| format!("{JWT_PREFIX}{t}"))
     }
 
-    fn build_request(&self, method: reqwest::Method, url: &str) -> reqwest::blocking::RequestBuilder {
-        let mut req = self.client
+    fn build_request(
+        &self,
+        client: &reqwest::blocking::Client,
+        method: reqwest::Method,
+        url: &str,
+    ) -> reqwest::blocking::RequestBuilder {
+        let mut req = client
             .request(method, url)
             .header("User-Agent", USER_AGENT)
             .header("Content-Type", "application/json");
@@ -128,7 +187,8 @@ impl ApiClient {
         absolute_base: Option<&str>,
     ) -> Result<ApiResponse, ApiError> {
         let url = self.resolve_url(path, absolute_base);
-        let mut builder = self.build_request(reqwest::Method::GET, &url);
+        let client = self.current_client()?;
+        let mut builder = self.build_request(&client, reqwest::Method::GET, &url);
         if let Some(q) = query {
             builder = builder.query(q);
         }
@@ -137,32 +197,34 @@ impl ApiClient {
 
     /// Fetch raw bytes with the same auth headers, for CDN avatar images.
     pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        let client = self.current_client()?;
         let response = self
-            .build_request(reqwest::Method::GET, url)
+            .build_request(&client, reqwest::Method::GET, url)
             .send()
-            .map_err(classify_send_error)?;
+            .map_err(|e| classify_api_error(self.selected_route().as_ref(), e))?;
         let status = response.status().as_u16();
         // A 4xx is a failure too: a 404 avatar must not be cached as bytes.
         if status >= 400 {
             return Err(ApiError::Http(status, String::new()));
         }
-        response.bytes().map(|b| b.to_vec()).map_err(|e| ApiError::Network(e.to_string()))
+        response.bytes().map(|b| b.to_vec()).map_err(|e| classify_api_error(self.selected_route().as_ref(), e))
     }
 
     fn post_builder(
         &self,
+        client: &reqwest::blocking::Client,
         url: &str,
         body: &Value,
         is_form: bool,
     ) -> reqwest::blocking::RequestBuilder {
         if is_form {
-            let mut b = self.client.post(url).header("User-Agent", USER_AGENT);
+            let mut b = client.post(url).header("User-Agent", USER_AGENT);
             if let Some(auth) = self.auth_header() {
                 b = b.header("Authorization", auth);
             }
             b.form(&serde_json::from_value::<std::collections::HashMap<String, String>>(body.clone()).unwrap_or_default())
         } else {
-            self.build_request(reqwest::Method::POST, url).json(body)
+            self.build_request(client, reqwest::Method::POST, url).json(body)
         }
     }
 
@@ -174,7 +236,8 @@ impl ApiClient {
         is_form: bool,
     ) -> Result<ApiResponse, ApiError> {
         let url = self.resolve_url(path, absolute_base);
-        self.send(self.post_builder(&url, body, is_form))
+        let client = self.current_client()?;
+        self.send(self.post_builder(&client, &url, body, is_form))
     }
 
     /// Same as `post`, with a tighter per-request timeout than the client's
@@ -188,7 +251,8 @@ impl ApiClient {
         timeout: Duration,
     ) -> Result<ApiResponse, ApiError> {
         let url = self.resolve_url(path, absolute_base);
-        self.send(self.post_builder(&url, body, is_form).timeout(timeout))
+        let client = self.current_client()?;
+        self.send(self.post_builder(&client, &url, body, is_form).timeout(timeout))
     }
 
     pub fn put(
@@ -198,7 +262,8 @@ impl ApiClient {
         absolute_base: Option<&str>,
     ) -> Result<ApiResponse, ApiError> {
         let url = self.resolve_url(path, absolute_base);
-        self.send(self.build_request(reqwest::Method::PUT, &url).json(body))
+        let client = self.current_client()?;
+        self.send(self.build_request(&client, reqwest::Method::PUT, &url).json(body))
     }
 
     pub fn delete(
@@ -209,7 +274,8 @@ impl ApiClient {
         absolute_base: Option<&str>,
     ) -> Result<ApiResponse, ApiError> {
         let url = self.resolve_url(path, absolute_base);
-        let mut builder = self.build_request(reqwest::Method::DELETE, &url);
+        let client = self.current_client()?;
+        let mut builder = self.build_request(&client, reqwest::Method::DELETE, &url);
         if let Some(q) = query {
             builder = builder.query(q);
         }
@@ -220,7 +286,7 @@ impl ApiClient {
     }
 
     fn send(&self, builder: reqwest::blocking::RequestBuilder) -> Result<ApiResponse, ApiError> {
-        let response = builder.send().map_err(classify_send_error)?;
+        let response = builder.send().map_err(|e| classify_api_error(self.selected_route().as_ref(), e))?;
         let status = response.status().as_u16();
         let body_text = response.text().unwrap_or_default();
         let data = if body_text.trim().is_empty() {
@@ -239,13 +305,82 @@ impl ApiClient {
     }
 }
 
-fn classify_send_error(err: reqwest::Error) -> ApiError {
-    if err.is_timeout() {
-        ApiError::Timeout
-    } else if err.is_connect() {
-        ApiError::Network(err.to_string())
-    } else {
-        ApiError::Network(err.to_string())
+fn classify_api_error(route: Option<&SocksRoute>, err: reqwest::Error) -> ApiError {
+    let message = classify_failure(route, &err);
+    if err.is_timeout() { ApiError::Timeout } else { ApiError::Network(message) }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn proxy_switching_recycles_pool_and_off_keeps_the_saved_endpoint() {
+        let store = Arc::new(Mutex::new(Store::in_memory()));
+        let api = ApiClient::with_base_url(store.clone(), "http://127.0.0.1:1");
+        assert_eq!(api.selected_route(), None);
+        api.prepare();
+        assert_eq!(api.prepare(), None);
+        {
+            let mut s = store.lock().unwrap();
+            s.prefs_set_bool("mpt_socks5_enabled", true);
+            s.prefs_set_string("mpt_socks5_host", "127.0.0.1");
+            s.prefs_set_int("mpt_socks5_port", 19999);
+        }
+        assert_eq!(api.prepare().map(|r| r.authority()).as_deref(), Some("127.0.0.1:19999"));
+        api.prepare();
+        store.lock().unwrap().prefs_set_bool("mpt_socks5_enabled", false);
+        assert_eq!(api.selected_route(), None);
+        assert!(api.prepare().is_none());
+        assert_eq!(store.lock().unwrap().prefs_get_int("mpt_socks5_port"), Some(19999));
+    }
+
+    #[test]
+    fn proxy_change_takes_effect_on_the_next_already_running_client_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 3];
+            stream.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+            // Consume the domain destination, including the hostname in the
+            // SOCKS request rather than a pre-resolved IP. `socks5h` does DNS
+            // at the proxy; the injected non-routable `.invalid` domain would
+            // fail locally if reqwest resolved it before the handshake.
+            let mut head = [0u8; 5];
+            stream.read_exact(&mut head).unwrap();
+            let len = head[4] as usize;
+            let mut destination = vec![0u8; len];
+            stream.read_exact(&mut destination).unwrap();
+            let mut port = [0u8; 2];
+            stream.read_exact(&mut port).unwrap();
+            (head[3], String::from_utf8_lossy(&destination), u16::from_be_bytes(port))
+        });
+        let store = Arc::new(Mutex::new(Store::in_memory()));
+        {
+            let mut s = store.lock().unwrap();
+            s.prefs_set_bool("mpt_socks5_enabled", false);
+            s.prefs_set_string("mpt_socks5_host", "127.0.0.1");
+            s.prefs_set_int("mpt_socks5_port", proxy_addr.port() as i64);
+        }
+        let api = ApiClient::with_base_url(store.clone(), "http://ypt.example.invalid");
+        api.prepare(); // This client was already in use before the user enabled SOCKS.
+        store.lock().unwrap().prefs_set_bool("mpt_socks5_enabled", true);
+        // The proxy closes after the handshake; this must get as far as SOCKS,
+        // not quietly continue using the old direct pool.
+        assert!(api.get("/probe", None, None).is_err());
+        let (atyp, domain, port) = handle.join().unwrap();
+        assert_eq!(atyp, 3);
+        assert_eq!(domain, "ypt.example.invalid");
+        assert_eq!(port, 80);
+        assert!(store.lock().unwrap().prefs_get_bool("mpt_socks5_enabled") == Some(true));
+        assert!(api.selected_route().is_some());
+        assert_eq!(json!({}), json!({}));
     }
 }
 

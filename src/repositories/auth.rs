@@ -102,8 +102,23 @@ impl AuthRepository {
 
     fn save_token(&self, token: &str) {
         if let Ok(mut store) = self.store.lock() {
+            // Keep the primary token entry in both files for installed builds.
+            // Remove any stale profile copy, so a login cannot keep a third copy.
             store.secure_set(crate::api::KEY_JWT_TOKEN, token);
             store.prefs_set_string(crate::api::KEY_JWT_TOKEN, token);
+            if let Some(raw) = store.prefs_get_string(KEY_CACHED_USER) {
+                if let Ok(mut profile) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(object) = profile.as_object_mut() {
+                        object.remove("jwtToken");
+                        object.remove("jwt_token");
+                        object.remove("jwt");
+                        object.remove("token");
+                    }
+                    if let Ok(clean) = serde_json::to_string(&profile) {
+                        store.prefs_set_string(KEY_CACHED_USER, &clean);
+                    }
+                }
+            }
             store.flush();
         }
     }
@@ -142,7 +157,16 @@ impl AuthRepository {
     }
 
     pub fn cache_user(&self, user: &UserModel) {
-        let json = user.to_json();
+        let mut json = user.to_json();
+        // Tokens live in their own store entries. Copying the JWT into the
+        // profile cache left another readable/exportable copy after login and
+        // made the profile look credential-bearing when it is only UI metadata.
+        if let Some(profile) = json.as_object_mut() {
+            profile.remove("jwtToken");
+            profile.remove("jwt_token");
+            profile.remove("jwt");
+            profile.remove("token");
+        }
         let encoded = serde_json::to_string(&json).unwrap_or_default();
         if let Ok(mut store) = self.store.lock() {
             store.prefs_set_string(KEY_CACHED_USER, &encoded);

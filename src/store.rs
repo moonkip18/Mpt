@@ -1,6 +1,6 @@
-//! Persistent storage. Replaces `shared_preferences` + `flutter_secure_storage`
-//! with JSON files under `%APPDATA%\Mpt` (mirrors the Flutter app's own
-//! dual-write of the JWT into both backends).
+//! Persistent storage in JSON files under `%APPDATA%\Mpt`. Credentials are
+//! written to both legacy files so existing installs keep their sign-in; these
+//! are regular user-owned files, not an OS credential vault.
 
 use std::fs;
 use std::path::PathBuf;

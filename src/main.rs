@@ -12,6 +12,7 @@
 // No console window behind the app when double-clicked from Explorer.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alarm;
 mod api;
 mod auth;
 mod background;
@@ -23,6 +24,7 @@ mod holiday;
 mod localization;
 mod model_utils;
 mod models;
+mod network;
 mod oauth;
 mod offline_sync;
 mod repositories;
@@ -52,7 +54,8 @@ use crate::repositories::subject::SubjectRepository;
 use crate::repositories::timer::TimerRepository;
 use crate::settings::SettingsState;
 use crate::state::Shared;
-use crate::timer::{spawn_timer_thread, TimerCmd, TimerDeps};
+use crate::network::ProxyCheckState;
+use crate::timer::{spawn_timer_thread, AlarmWake, TimerCmd, TimerDeps};
 
 const WINDOW_TITLE: &str = "Mpt";
 const FULL_SIZE: [f32; 2] = [1180.0, 760.0];
@@ -97,6 +100,12 @@ pub struct MptApp {
     /// Skip the popover's click-outside dismissal on the frame it opens.
     pub(crate) settings_just_opened: bool,
     pub(crate) settings: SettingsState,
+    /// Shared with the alarm worker and other contexts so natural completion
+    /// reads the latest sound/notification choices without restarting a Pod.
+    pub(crate) live_settings: Arc<Mutex<SettingsState>>,
+    pub(crate) proxy_test: Arc<Mutex<ProxyCheckState>>,
+    pub(crate) settings_draft: ui::settings_dot::SettingsDraft,
+    pub(crate) alarm_palette_open: bool,
     pub(crate) store: Arc<Mutex<store::Store>>,
 
     // Study-screen overlays.
@@ -104,8 +113,8 @@ pub struct MptApp {
     pub(crate) logout_requested: bool,
     /// Non-blocking logout: when set, we're waiting for the timer to stop.
     logout_stop_sent: Option<Instant>,
-    /// The worker actually picked the stop up; without this the first frame
-    /// after sending Stop would see `busy == false` and log out too early.
+    /// Whether the logout requested a processing timer stop or may finish as
+    /// soon as the stopped timer worker reports not busy.
     logout_saw_busy: bool,
     /// One-shot: replay the offline queue the first time the study screen shows.
     pub(crate) synced_on_entry: bool,
@@ -136,12 +145,14 @@ pub struct MptApp {
     pub(crate) subject_draft: String,
     /// YPT day-reset hour, copied for the UI's offline stats math.
     pub(crate) day_reset_hour: i64,
+    pub(crate) pod_resetting: bool,
+    account_done: std::sync::mpsc::Receiver<()>,
+    subjects_ready: bool,
 }
 
 /// Everything the timer thread needs, parked until authentication happens.
 struct TimerArgs {
     deps: Arc<TimerDeps>,
-    settings: SettingsState,
 }
 
 impl MptApp {
@@ -151,6 +162,9 @@ impl MptApp {
         let store = Arc::new(Mutex::new(store::Store::load()));
         let settings = SettingsState::from_store(&store.lock().unwrap_or_else(|e| e.into_inner()));
         let day_reset_hour = settings.day_reset_hour;
+        let live_settings = Arc::new(Mutex::new(settings.clone()));
+        let proxy_test = Arc::new(Mutex::new(ProxyCheckState::default()));
+        let settings_draft = ui::settings_dot::SettingsDraft::from_settings(&settings);
         // Persisted settings drive the runtime holiday switches on every launch.
         holiday::set_enabled(settings.snow_enabled);
         holiday::set_intensity(settings.snow_intensity);
@@ -175,9 +189,11 @@ impl MptApp {
         offline_repo.attach_notifier(offline_tx.clone());
         let offline_tx_for_auth = offline_tx.clone();
 
+        let (account_tx, account_done) = std::sync::mpsc::channel();
         let auth_tx = spawn_auth_thread(
             shared.clone(),
             auth_repo,
+            account_tx,
             Box::new(move || {
                 // Entering the app: replay any stops queued while signed out.
                 let _ = offline_tx_for_auth.send(OfflineCmd::SyncNow);
@@ -191,8 +207,8 @@ impl MptApp {
                 subjects: subject_repo as _,
                 offline: offline_repo,
                 session_store: store.clone(),
+                wake: Some(AlarmWake { ctx: cc.egui_ctx.clone(), settings: live_settings.clone() }),
             }),
-            settings: settings.clone(),
         });
 
         // Check for a newer release every time the app is opened. A newer
@@ -231,6 +247,10 @@ impl MptApp {
             settings_open: false,
             settings_just_opened: false,
             settings,
+            live_settings,
+            proxy_test,
+            settings_draft,
+            alarm_palette_open: false,
             store: store.clone(),
             last_update_check: Some(Instant::now()),
             positioned: false,
@@ -240,6 +260,9 @@ impl MptApp {
             subject_create_pending: None,
             subject_draft: String::new(),
             day_reset_hour,
+            pod_resetting: false,
+            account_done,
+            subjects_ready: false,
         }
     }
     /// Send a command to the timer thread, spawning it on first use.
@@ -258,20 +281,36 @@ impl MptApp {
         let tx = spawn_timer_thread(
             self.shared.clone(),
             args.deps.clone(),
-            args.settings.clone(),
+            SettingsState::from_store(&self.store.lock().unwrap_or_else(|e| e.into_inner())),
             None,
         );
         let _ = slot.replace(tx.clone());
         Some(tx)
     }
 
-    /// Tear the timer thread down (logout); the next sign-in bootstraps fresh.
+    /// Swap a new account's timer in without a stale command cards having to
+    /// race a sleeping thread. A replaced in-flight POST may still finish on
+    /// its old thread, but its snapshot belongs to the pre-logout identity and
+    /// must not be deleted from the file until that thread has stopped.
     fn shutdown_timer(&self) {
         if let Ok(mut slot) = self.timer_tx.lock() {
             if let Some(tx) = slot.take() {
                 let _ = tx.send(TimerCmd::Shutdown);
             }
         }
+    }
+
+    /// Retire an old worker and wait for its thread to finish, so the next
+    /// sign-in starts a clean timer with the newly saved routing/settings.
+    fn retire_timer_and_wait(&self) {
+        let Some(tx) = self.timer_tx.lock().ok().and_then(|mut tx| tx.take()) else { return; };
+        let (reply, ready) = std::sync::mpsc::channel();
+        if tx.send(crate::timer::TimerCmd::ShutdownAndJoin(reply)).is_err() {
+            return;
+        }
+        // Normal Stop can be up to HTTP timeout + polling; wait only a short
+        // frame-safety budget here when switching identity while UI remains live.
+        let _ = ready.recv_timeout(Duration::from_millis(1200));
     }
 
     pub fn toggle_mini(&mut self, ctx: &egui::Context) {
@@ -328,10 +367,19 @@ impl MptApp {
         }
         self.closing = true;
         self.close_started = Some(Instant::now());
-        let (has_session, busy) = {
+        let (has_session, busy, breaking) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.timer.has_session(), guard.timer.busy)
+            let t = &guard.timer;
+            (t.has_session(), t.busy, t.is_pomodoro() && t.is_resting)
         };
+        if breaking && !busy {
+            // A break is local and needs no network round-trip: keep its exact
+            // timestamps/targets for the next launch and close this frame.
+            self.send_timer(TimerCmd::StepOutForBreak);
+            self.close_started = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         self.close_saw_busy = busy;
         if has_session {
             self.send_timer(TimerCmd::Stop);
@@ -371,16 +419,112 @@ impl MptApp {
         self.subject_draft.clear();
         self.synced_on_entry = false;
         self.loaded_at = None;
-        self.shutdown_timer();
-        // Drop the timer snapshot and offline queue before the next account
-        // bootstraps; otherwise the new account inherits a session that belongs
-        // to the previous one.
-        if let Some(args) = &self.timer_args {
-            timer_session_store::TimerSessionStore::clear(&args.deps.session_store);
+        alarm::stop();
+        *self.proxy_test.lock().unwrap_or_else(|e| e.into_inner()) = ProxyCheckState::default();
+        if self.pod_resetting {
+            self.pod_resetting = false;
+            self.timer_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+            // The explicit End break (or the natural break expiry) was the only
+            // reason for this cleanup. A saved sign-in can resume; a pending
+            // focus is never deleted here.
+            if let Some(args) = &self.timer_args {
+                if timer_session_store::TimerSessionStore::load(&args.deps.session_store)
+                    .is_some_and(|snapshot| snapshot.is_resting)
+                {
+                    timer_session_store::TimerSessionStore::clear(&args.deps.session_store);
+                }
+            }
+        } else {
+            if let Some(args) = &self.timer_args {
+                let snapshot = {
+                    let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let t = &guard.timer;
+                    t.current_subject.as_ref().filter(|_| t.is_pomodoro() && t.has_session()).map(|s| {
+                        timer_session_store::TimerSessionSnapshot {
+                            subject_id: s.id, subject_title: s.title.clone(),
+                            segment_start_at: t.is_running.then(|| t.segment_start_at.map(|d| d.timestamp_millis())).flatten(),
+                            accumulated_ms: t.accumulated_ms, is_resting: t.is_resting,
+                            rest_start_at: t.is_resting.then(|| t.rest_start_at.map(|d| d.timestamp_millis())).flatten(),
+                            session_rest_ms: t.session_rest_ms, saved_at: chrono::Local::now().timestamp_millis(),
+                            mode: Some(crate::settings::TimerMode::Pomodoro),
+                            focus_target_ms: Some(t.focus_target_ms),
+                            break_target_ms: Some(t.break_target_ms),
+                        }
+                    })
+                };
+                if let Some(snapshot) = snapshot {
+                    timer_session_store::TimerSessionStore::save(&args.deps.session_store, &snapshot);
+                }
+            }
+            // Keep the timer channel until the auth lane acknowledges Logout.
+            // Only then can no old-token request read the per-account queue.
         }
+        // The auth worker returns a receipt after removing both token copies
+        // and all prior auth requests have run. Only then is the old queue erased.
+        self.auth_tx.send(AuthCmd::Logout).ok();
+    }
+
+    /// The auth worker's Logout is ordered after its prior token-bearing work.
+    /// Only then may the UI drop the per-account queue, and only a genuine
+    /// account logout releases (rather than closes) the account-restored Pod.
+    fn retire_worker_after_logout(&mut self) {
+        self.logout_stop_sent = None;
+        self.logout_saw_busy = false;
+        self.synced_on_entry = false;
+        self.subjects_ready = false;
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer = crate::state::TimerState::default();
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer_booted = false;
         let _ = self.offline_tx.send(OfflineCmd::Reset);
-        let _ = self.group_tx.send(GroupCmd::Select(None));
-        let _ = self.auth_tx.send(AuthCmd::Logout);
+        self.group_tx.send(GroupCmd::Select(None)).ok();
+        if self.pod_resetting {
+            self.pod_resetting = false;
+            if let Some(args) = &self.timer_args {
+                if timer_session_store::TimerSessionStore::load(&args.deps.session_store)
+                    .is_some_and(|s| s.is_resting)
+                {
+                    timer_session_store::TimerSessionStore::clear(&args.deps.session_store);
+                }
+            }
+            let _ = self.auth_tx.send(AuthCmd::ResumeSavedLogin);
+        }
+        // The old timer uses the same shared snapshot as the next worker. Its
+        // in-flight network call may still return; because there is no app
+        // shutdown join, retain the channel until that call cannot mutate state
+        // for the next user. With no requests in flight this closes immediately;
+        // the next sign-in waits for a new epoch only, not a blind delay.
+        if let Some(tx) = self.timer_tx.lock().ok().and_then(|mut slot| slot.take()) {
+            let _ = tx.send(TimerCmd::Shutdown);
+        }
+    }
+
+    /// Account switch, after the previous token-lane requests have settled.
+    /// Saving the active pod first means even a timeout/retry never loses time.
+    pub(crate) fn finish_account_logout(&mut self) {
+        if self.pod_resetting { return; }
+        if let Some(args) = &self.timer_args {
+            let snapshot = {
+                let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let t = &guard.timer;
+                t.current_subject.as_ref().filter(|_| t.is_pomodoro() && t.has_session()).map(|s| {
+                    timer_session_store::TimerSessionSnapshot {
+                        subject_id: s.id, subject_title: s.title.clone(),
+                        segment_start_at: t.is_running.then(|| t.segment_start_at.map(|d| d.timestamp_millis())).flatten(),
+                        accumulated_ms: t.accumulated_ms, is_resting: t.is_resting,
+                        rest_start_at: t.is_resting.then(|| t.rest_start_at.map(|d| d.timestamp_millis())).flatten(),
+                        session_rest_ms: t.session_rest_ms, saved_at: chrono::Local::now().timestamp_millis(),
+                        mode: Some(crate::settings::TimerMode::Pomodoro),
+                        focus_target_ms: Some(t.focus_target_ms),
+                        break_target_ms: Some(t.break_target_ms),
+                    }
+                })
+            };
+            if let Some(snapshot) = snapshot {
+                timer_session_store::TimerSessionStore::save(&args.deps.session_store, &snapshot);
+            }
+        }
+        // The auth lane no longer sends authenticated requests under the old
+        // token. Clear this account's queue now, before revealing the login.
+        self.auth_tx.send(AuthCmd::Logout).ok();
     }
 
     /// Window focus: refresh the day's totals as soon as the window comes back.
@@ -459,6 +603,8 @@ impl eframe::App for MptApp {
 
         self.handle_focus(&ctx);
         self.handle_close_budget(&ctx);
+        crate::ui::settings_dot::pump_proxy_check(self, &ctx);
+        crate::ui::study::pump_pod_end(self, &ctx);
 
         // First frame: place the window in the middle of the monitor.
         if !self.positioned {
@@ -476,29 +622,34 @@ impl eframe::App for MptApp {
             }
         }
 
-        // Sign-out requested from the subject panel: non-blocking state machine
-        // so the frame never sleeps while a live session is stopped.
+        // Sign-out waits for the worker's Stop to finish, then hands off to the
+        // auth lane. That logout command is ordered after any in-flight YPT
+        // requests, so the queue is cleared only when no old-token request can
+        // still consume it. A local Pomodoro break does not wait on YPT.
         if self.logout_requested && self.logout_stop_sent.is_none() {
-            let live = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.has_session();
-            if live {
-                self.send_timer(TimerCmd::Stop);
-                self.logout_stop_sent = Some(Instant::now());
-                self.logout_saw_busy = false;
-            } else {
-                // No live session, complete logout immediately
+            self.logout_requested = false;
+            let state = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.clone();
+            self.logout_saw_busy = state.busy;
+            self.logout_stop_sent = Some(Instant::now());
+            if state.is_pomodoro() && !state.busy {
+                self.pod_resetting = true;
                 self.complete_logout();
+                return;
+            }
+            if !state.busy { self.send_timer(TimerCmd::Stop); }
+        }
+        if self.logout_stop_sent.is_some() {
+            let state = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.clone();
+            let done = (!self.logout_saw_busy && !state.busy)
+                || (self.logout_saw_busy && !state.busy)
+                || self.logout_stop_sent.is_some_and(|t| t.elapsed() >= Duration::from_secs(17));
+            if done {
+                self.finish_account_logout();
+                let _ = self.account_done.try_recv();
             }
         }
-        // Wait for stop to settle (non-blocking)
-        if let Some(sent_at) = self.logout_stop_sent {
-            let busy = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.busy;
-            self.logout_saw_busy |= busy;
-            let elapsed = sent_at.elapsed();
-            // Complete once the stop actually ran and finished, or after the
-            // 300 ms budget — the snapshot still holds whatever is in flight.
-            if (self.logout_saw_busy && !busy) || elapsed >= Duration::from_millis(300) {
-                self.complete_logout();
-            }
+        if self.account_done.try_recv().is_ok() {
+            self.retire_worker_after_logout();
         }
 
         let (authenticated, loading) = {
@@ -506,8 +657,12 @@ impl eframe::App for MptApp {
             (guard.auth.is_authenticated(), guard.auth.is_loading)
         };
         if authenticated {
+            if !self.subjects_ready {
+                self.subjects_ready = true;
+                self.selected_group_id = None;
+                self.ensure_timer_thread();
+            }
             // First frame after sign-in bootstraps the timer thread.
-            let _ = self.ensure_timer_thread();
             // Stamp the loaded moment once the timer thread has answered with
             // real state — that is the frame the settle should start from.
             let booted = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer_booted;
@@ -516,12 +671,13 @@ impl eframe::App for MptApp {
             }
         } else {
             self.is_mini = false;
+            self.subjects_ready = false;
         }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::colors::BACKGROUND))
             .show(ui, |ui| {
-                self.background.paint(ui, authenticated);
+                        self.background.paint(ui, authenticated);
 
                 if !authenticated {
                     if loading {
@@ -535,7 +691,7 @@ impl eframe::App for MptApp {
                 }
             });
 
-        // holiday:: consolidated settings popover sits above the snow foreground.
+        // The consolidated settings popover sits above the snow foreground.
         ui::settings_dot::popover(self, &ctx);
         self.resize_edges(&ctx, ui);
     }

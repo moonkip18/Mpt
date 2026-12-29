@@ -1,14 +1,15 @@
 //! Port of `lib/features/timer/timer_session_store.dart`.
 //!
-//! YPT keeps a session open until an explicit stop, so the in-progress session
-//! is snapshotted to disk and rebuilt after a crash or restart — including the
-//! rest phase and time accumulated before a pause.
+//! In-progress timers survive a restart. A snapshot records the timer mode and
+//! original targets as well as wall-clock anchors, so editing Settings later
+//! cannot change the shape of a restored block.
 
 use chrono::{DateTime, Duration, Local};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::store::Store;
+use crate::settings::TimerMode;
 
 const STORAGE_KEY: &str = "mpt_active_timer_session";
 
@@ -24,6 +25,10 @@ pub struct TimerSessionSnapshot {
     pub rest_start_at: Option<i64>,
     pub session_rest_ms: i64,
     pub saved_at: i64,
+    /// None = legacy stopwatch snapshot written by a pre-Pomodoro build.
+    pub mode: Option<TimerMode>,
+    pub focus_target_ms: Option<i64>,
+    pub break_target_ms: Option<i64>,
 }
 
 impl TimerSessionSnapshot {
@@ -37,6 +42,9 @@ impl TimerSessionSnapshot {
             "rest_start_at": self.rest_start_at,
             "session_rest_ms": self.session_rest_ms,
             "saved_at": self.saved_at,
+            "mode": self.mode.unwrap_or(TimerMode::Stopwatch).id(),
+            "focus_target_ms": self.focus_target_ms,
+            "break_target_ms": self.break_target_ms,
         })
     }
 
@@ -57,7 +65,51 @@ impl TimerSessionSnapshot {
                 .get("saved_at")
                 .and_then(Value::as_i64)
                 .unwrap_or_else(|| Local::now().timestamp_millis()),
+            // The new build always writes `mode` and strict duration fields.
+            // Old stopwatch snapshots omit `mode` and are restored unchanged.
+            // An unrecognised or missing mode must remain a Stopwatch session:
+            // it must never make focus auto-stop after twenty-five minutes.
+            mode: match json.get("mode").and_then(Value::as_str) {
+                None => None,
+                Some("stopwatch") => Some(TimerMode::Stopwatch),
+                Some("pomodoro") => Some(TimerMode::Pomodoro),
+                Some(_) => return Self::invalid(),
+            },
+            focus_target_ms: json.get("focus_target_ms").and_then(Value::as_i64)
+                // The example build wrote durations in these fields. Accept them
+                // on migration, capped to the current editor's bounds.
+                .or_else(|| json.get("pomo_focus_target_ms").and_then(Value::as_i64))
+                .filter(|ms| (1..=360 * 60_000).contains(ms)),
+            break_target_ms: json.get("break_target_ms").and_then(Value::as_i64)
+                .or_else(|| json.get("pomo_rest_target_ms").and_then(Value::as_i64))
+                .filter(|ms| (1..=180 * 60_000).contains(ms)),
         }
+    }
+
+    /// Used only for a snapshot with an explicitly unknown mode. With no valid
+    /// anchor it expires instead of resuming an arbitrary idle clock.
+    fn invalid() -> Self {
+        Self {
+            subject_id: -1, subject_title: String::new(), segment_start_at: None,
+            accumulated_ms: 0, is_resting: false, rest_start_at: None, session_rest_ms: 0,
+            saved_at: 0, mode: None, focus_target_ms: None, break_target_ms: None,
+        }
+    }
+
+    pub fn mode(&self) -> TimerMode {
+        self.mode.unwrap_or(TimerMode::Stopwatch)
+    }
+
+    pub fn focus_target_ms(&self) -> i64 {
+        self.focus_target_ms
+            .filter(|ms| *ms > 0)
+            .unwrap_or(25 * 60_000)
+    }
+
+    pub fn break_target_ms(&self) -> i64 {
+        self.break_target_ms
+            .filter(|ms| *ms > 0)
+            .unwrap_or(5 * 60_000)
     }
 
     pub fn segment_start(&self) -> Option<DateTime<Local>> {

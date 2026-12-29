@@ -22,6 +22,7 @@ pub enum AuthCmd {
     CancelGoogle,
     SignUpGoogle { nickname: String, category_id: i64, country_id: i64 },
     Logout,
+    ResumeSavedLogin,
     UpdateNickname(String),
     UpdateStatusMessage(String),
     Shutdown,
@@ -39,12 +40,13 @@ pub struct PendingGoogleUser {
 pub fn spawn_auth_thread(
     shared: Arc<Mutex<Shared>>,
     repo: Arc<AuthRepository>,
+    account_done: Sender<()>,
     on_signed_in: Box<dyn Fn() + Send + Sync>,
 ) -> Sender<AuthCmd> {
     let (tx, rx) = std::sync::mpsc::channel();
     let worker_tx = tx.clone();
     std::thread::spawn(move || {
-        let mut ctrl = AuthController::new(shared, repo, worker_tx, on_signed_in);
+        let mut ctrl = AuthController::new(shared, repo, worker_tx, on_signed_in).on_account_logout(account_done);
         ctrl.run(rx);
     });
     tx
@@ -59,6 +61,10 @@ struct AuthController {
     /// Shared with an in-flight Google OAuth loopback wait so `CancelGoogle`
     /// can abort it instead of waiting for the 180 s timeout.
     google_cancel: Arc<AtomicBool>,
+    /// Set for the account boundary: the next Logout is the command that
+    /// arrives after all already-queued YPT requests; it removes the token and
+    /// sends a receipt to the UI, which then clears the per-account queue.
+    account_done: Option<Sender<()>>,
 }
 
 impl AuthController {
@@ -75,7 +81,13 @@ impl AuthController {
             on_signed_in,
             pending_google: None,
             google_cancel: Arc::new(AtomicBool::new(false)),
+            account_done: None,
         }
+    }
+
+    pub fn on_account_logout(mut self, done: Sender<()>) -> Self {
+        self.account_done = Some(done);
+        self
     }
 
     fn run(&mut self, rx: Receiver<AuthCmd>) {
@@ -99,6 +111,7 @@ impl AuthController {
                     self.sign_up_google(&nickname, category_id, country_id)
                 }
                 AuthCmd::Logout => self.logout(),
+                AuthCmd::ResumeSavedLogin => self.resume_saved_login(),
                 AuthCmd::UpdateNickname(n) => self.update_nickname(&n),
                 AuthCmd::UpdateStatusMessage(s) => self.update_status_message(&s),
             }
@@ -354,9 +367,30 @@ impl AuthController {
         }
     }
 
+    /// Used when a Pomodoro break ends with no account change. Restore the
+    /// persisted profile locally first so the login button disappears without
+    /// waiting for YPT to come back (e.g. the user is in a SOCKS-only VPN).
+    fn resume_saved_login(&self) {
+        let Some(token) = self.repo.get_stored_token().filter(|t| !t.is_empty()) else { return; };
+        let cached = self.repo.store_handle().lock().ok()
+            .and_then(|s| s.prefs_get_string("cached_user_profile"))
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .map(|v| crate::models::UserModel::from_json(&v, &token));
+        if let Some(user) = cached {
+            self.set_user(user);
+        }
+    }
+
     fn logout(&self) {
         self.repo.logout();
+        self.pending_google = None;
+        self.google_cancel.store(true, Ordering::SeqCst);
+        if let Some(main) = &self.account_done {
+            let _ = main.send(());
+            return;
+        }
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.auth.is_loading = false;
         guard.auth.user = None;
         guard.auth.is_loading = false;
         guard.auth.error_message = None;
@@ -365,7 +399,9 @@ impl AuthController {
         guard.timer = crate::state::TimerState::default();
         guard.timer.last_study_date = String::new();
         // The next account must wait for its own timer bootstrap instead of
-        // inheriting this account's "booted" flag.
+        // inheriting this account's "booted" flag. Keep a previously signed-out
+        // Pod's break anchored for reauthentication, never for a before-start
+        // or signed-out timer.
         guard.timer_booted = false;
         guard.groups = crate::state::GroupsState::default();
         guard.offline = crate::state::OfflineSyncState::default();

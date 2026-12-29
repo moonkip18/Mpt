@@ -7,6 +7,7 @@ use chrono::{DateTime, Local};
 
 use crate::daily_stats::DailyStats;
 use crate::models::{GroupMemberModel, GroupModel, OfflineSessionModel, SubjectModel, UserModel};
+use crate::settings::TimerMode;
 
 #[derive(Clone, Debug, Default)]
 pub struct AuthState {
@@ -57,6 +58,18 @@ pub struct TimerState {
 
     /// Rest milliseconds accumulated before the current rest segment.
     pub accumulated_rest_ms: i64,
+
+    // Timer mode belongs to the running session, not to the settings editor.
+    // A countdown target is a snapshot taken when focus starts: editing the
+    // default lengths in Settings never stretches or shrinks an active Pod.
+    pub mode: TimerMode,
+    pub focus_target_ms: i64,
+    pub break_target_ms: i64,
+    /// Only updated by the timer worker. The UI derives the running remaining
+    /// time from `session_elapsed_ms`, so frames don't require another lock or
+    /// an additional countdown timer.
+    pub focus_ceiling_ms: i64,
+    pub break_ceiling_ms: i64,
 }
 
 impl Default for TimerState {
@@ -79,6 +92,11 @@ impl Default for TimerState {
             notice: None,
             remote_active: false,
             accumulated_rest_ms: 0,
+            mode: TimerMode::Stopwatch,
+            focus_target_ms: 25 * 60_000,
+            break_target_ms: 5 * 60_000,
+            focus_ceiling_ms: 0,
+            break_ceiling_ms: 0,
         }
     }
 }
@@ -94,6 +112,31 @@ impl TimerState {
         if delta > 0 { delta } else { 0 }
     }
 
+    pub fn is_pomodoro(&self) -> bool {
+        self.mode == TimerMode::Pomodoro
+    }
+
+    pub fn focused_ms(&self) -> i64 {
+        self.session_elapsed_ms.min(self.focus_ceiling_ms).max(0)
+    }
+
+    /// Remaining focus time or break time. Only a Pomodoro Pod uses this;
+    /// stopwatch (including Stopwatch "rest" and paused) is elapsed-time mode.
+    pub fn remaining_ms(&self) -> i64 {
+        if !self.is_pomodoro() {
+            return 0;
+        }
+        if self.is_resting {
+            (self.break_target_ms - self.session_rest_ms.max(self.accumulated_rest_ms)).max(0)
+        } else {
+            (self.focus_target_ms - self.session_elapsed_ms).max(0)
+        }
+    }
+
+    pub fn clock_ms(&self) -> i64 {
+        if self.is_pomodoro() { self.remaining_ms() } else { self.session_elapsed_ms }
+    }
+
     /// Today's total as the user should see it right now.
     pub fn display_total_ms(&self) -> i64 {
         self.stats.total_ms + self.live_delta_ms()
@@ -104,8 +147,14 @@ impl TimerState {
         self.stats.with_live_delta(
             self.current_subject.as_ref().map(|s| s.id),
             self.current_subject.as_ref().map(|s| s.title.as_str()),
-            self.live_delta_ms(),
+            self.focused_ms() - self.last_synced_ms,
         )
+    }
+
+    /// A live focus block counts only time up to its own target, even if the
+    /// timer worker hasn't yet persisted a completed block at the next tick.
+    pub fn display_total_ms(&self) -> i64 {
+        self.stats.total_ms + (self.focused_ms() - self.last_synced_ms).max(0)
     }
 
     pub fn clear_notice(&mut self) {

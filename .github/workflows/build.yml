@@ -7,16 +7,21 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
   windows:
     runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      # Both Google credentials are stored as repository secrets. Never put
+      # them in workflow code; a missing client id just hides Google's button.
+      MPT_GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
@@ -27,6 +32,11 @@ jobs:
         run: cargo clippy --locked --all-targets
 
       - name: Build
+        env:
+          # Build-time credentials are compiled in. A missing secret is simply
+          # not set: the build still succeeds and Google's button stays hidden.
+          GOOGLE_CLIENT_ID: ${{ env.MPT_GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
         run: cargo build --release --locked
 
       - name: Package

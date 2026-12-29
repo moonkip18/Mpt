@@ -309,10 +309,12 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         + 46.0
         + 12.0
         + 46.0
-        + if error.is_some() { 14.0 + 20.0 } else { 0.0 }
-        + 38.0
+        + if app.google_enabled { 10.0 + 42.0 } else { 0.0 }
+        + 14.0
+        + 19.0
+        + if error.is_some() { 12.0 + 28.0 } else { 0.0 }
+        + 36.0
         + 46.0
-        + if app.google_enabled { 10.0 + 46.0 } else { 0.0 }
         + 26.0
         + 40.0;
 
@@ -428,29 +430,53 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         app.obscure_password = !app.obscure_password;
     }
 
-    // Error line: accent dot + copy.
+    // OAuth uses the regular browser. A single quiet divider + third action
+    // is enough hierarchy; the Google mark is painted locally (no CDN asset).
+    // It stays purposeful and carries no forbidden custom-client branding.
+    if app.google_enabled {
+        let oauth = rect(10.0, 42.0);
+        let g = ui.interact(oauth, sid("mpt.login.google"), Sense::click());
+        let gh = ui.ctx().animate_bool_with_time(sid("mpt.login.google.hover"), g.hovered() && !busy, 0.12);
+        let down = g.is_pointer_button_down_on() && !busy;
+        let paint = oauth.shrink(down as u8 as f32 * 0.8);
+        ui.painter().rect_filled(paint, 3.0, mix(Color32::TRANSPARENT, SURFACE, if gh > 0.01 { 0.42 + gh * 0.58 } else { 0.20 }));
+        ui.painter().rect_stroke(paint, 3.0, Stroke::new(1.0, mix(LINE, LINE_STRONG, gh)), StrokeKind::Inside);
+        let ink = if busy { INK_FAINT } else { mix(INK_DIM, INK, gh) };
+        let copy = "Continue with Google";
+        let galley = ui.painter().layout_no_wrap(copy.into(), font(13.0, fonts::UI), ink);
+        let mark_x = oauth.center().x - galley.size().x * 0.5 - 12.0;
+        // Three concentric arcs in a restrained grayscale lockup. Same stroke
+        // weight as the title-bar icons; an aria-like label is the button text.
+        let mc = Pos2::new(mark_x - 2.0, oauth.center().y);
+        let arc = |start:f32, end:f32| -> Vec<Pos2> { (0..=14).map(|i| { let a = start + (end - start) * i as f32 / 14.0; mc + Vec2::new(a.cos(), a.sin()) * 6.1 }).collect() };
+        let stroke = Stroke::new(1.55, ink);
+        ui.painter().add(egui::Shape::line(arc(-2.92, -0.20), stroke));
+        ui.painter().add(egui::Shape::line(arc(-0.65, 1.28), stroke));
+        ui.painter().add(egui::Shape::line(arc(1.62, 2.50), stroke));
+        ui.painter().line_segment([mc + Vec2::new(0.0, 0.0), mc + Vec2::new(6.4, 0.0)], Stroke::new(1.55, ink));
+        ui.painter().galley(Pos2::new(mark_x + 11.0, oauth.center().y - galley.size().y * 0.5), galley, ink);
+        if g.hovered() && !busy { g.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
+        if g.clicked() && !busy {
+            app.local_error = None;
+            let _ = app.auth_tx.send(AuthCmd::SignInGoogle);
+        }
+    }
+
+    // Error line: accent dot + copy. Errors live beneath the actions so a change
+    // in message length never shifts the user's email/password fields.
     if let Some(err) = error {
-        let err_rect = rect(14.0, 20.0);
+        let err_rect = rect(12.0, 28.0);
         let dot_rect = Rect::from_min_size(
             Pos2::new(err_rect.min.x + 5.0, err_rect.min.y + 6.0),
             Vec2::splat(4.0),
         );
         ui.painter().circle_filled(dot_rect.center(), 2.0, ACCENT);
-        let galley = ui.painter().layout(
-            err.to_string(),
-            font(12.0, fonts::UI),
-            ACCENT,
-            err_rect.width() - 17.0,
-        );
-        ui.painter().galley(
-            Pos2::new(err_rect.min.x + 17.0, err_rect.min.y + 3.0),
-            galley,
-            ACCENT,
-        );
+        let galley = ui.painter().layout(err.to_string(), font(12.0, fonts::UI), ACCENT, err_rect.width() - 17.0);
+        ui.painter().galley(Rect::from_min_size(Pos2::new(err_rect.min.x + 17.0, err_rect.min.y + 1.0), Vec2::new(galley.size().x, 24.0)).min, galley.with_clip_rect_intersection(Rect::from_min_size(err_rect.min, Vec2::new(err_rect.width() - 14.0, 24.0))), ACCENT);
     }
 
     // Primary action.
-    let btn_rect = rect(38.0, 46.0);
+    let btn_rect = rect(36.0, 46.0);
     let btn_resp = ui.interact(btn_rect, sid("mpt.login.submit"), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(
         sid("mpt.login.submit.hover"),

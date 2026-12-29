@@ -42,6 +42,7 @@ struct Snap {
     groups: GroupsState,
     user_name: String,
     day_reset_hour: i64,
+    settings: crate::settings::SettingsState,
 }
 
 fn snapshot(app: &MptApp) -> Snap {
@@ -57,6 +58,7 @@ fn snapshot(app: &MptApp) -> Snap {
             .map(|u| u.name.clone())
             .unwrap_or_default(),
         day_reset_hour: app.day_reset_hour,
+        settings: app.settings.clone(),
     }
 }
 
@@ -266,7 +268,9 @@ fn header(ui: &mut Ui, inner: Rect, snap: &Snap) {
 
 fn clock_block(ui: &mut Ui, at: Pos2, width: f32, room: f32, snap: &Snap) {
     let t = &snap.timer;
-    let state = if t.is_running {
+    let state = if t.is_pomodoro() {
+        if t.is_running { "FOCUSING" } else if t.is_resting { "ON A BREAK" } else { "POMODORO · READY" }
+    } else if t.is_running {
         "STUDYING"
     } else if t.is_resting {
         "RESTING"
@@ -307,15 +311,98 @@ fn clock_block(ui: &mut Ui, at: Pos2, width: f32, room: f32, snap: &Snap) {
     ui.painter()
         .galley(Pos2::new(at.x, top + 22.0), galley.clone(), INK);
 
-    let clock_str = format_clock(t.session_elapsed_ms);
+    // Remaining time in a Pod, elapsed time in a Stopwatch. Ceil the display
+    // to the next visible second so a new focus opens at 25:00 (not 24:59).
+    let (clock_str, big) = if t.is_pomodoro() {
+        let remaining = (t.remaining_ms() + 999) / 1000;
+        (format_clock(remaining * 1000), true)
+    } else {
+        (format_clock(t.session_elapsed_ms), false)
+    };
     let clock_galley = ui
         .painter()
         .layout_no_wrap(clock_str, font(86.0, fonts::MONO), INK);
     ui.painter().galley(
         Pos2::new(at.x, top + 58.0),
         clock_galley.clone(),
-        if t.is_running { INK } else { INK_DIM },
+        if t.is_pomodoro() && t.is_resting { INK_DIM } else if t.is_running { INK } else { INK_DIM },
     );
+    if big && t.is_pomodoro() {
+        // Deliberate stillness: a small tomato in the unused upper-right of
+        // the clock block, breathing once per four-second cycle. The clock
+        // stays on the left so no content jumps as focus ticks or rounds.
+        let cx = at.x + width - 30.0;
+        let cy = top + 97.0;
+        let time = ui.input(|i| i.time) as f32;
+        let (phase, accent, dim) = (t.is_running, t.is_resting, t.session_elapsed_ms == 0);
+        let breath = if phase { (time * std::f32::consts::TAU / 3.2).sin() * 0.5 + 0.5 } else { 0.0 };
+        let squash = if phase { [1.0 - breath * 0.025, 1.0 + breath * 0.05] } else { [1.0, 1.0] };
+        let salt = if accent { OK } else if dim { INK_FAINT } else { ACCENT };
+        let rice = if accent { OK.gamma_multiply(0.50) } else { INK_FAINT };
+        let body = mix(mix(INK_FAINT, ACCENT, if accent { 0.45 } else { 0.25 }), if accent { ACCENT } else { ACCENT }, if phase { breath * 0.52 } else { 0.0 });
+        let leaf = if accent { OK } else { mix(INK_FAINT, OK, 0.35) };
+        let pt = |x: f32, y: f32| Pos2::new(cx + x * 16.0 * squash[0], cy + y * 16.0 * squash[1]);
+        // Diffusion rings: tiny and sub-accent, never a stomping progress bar.
+        if phase {
+            let wave = (time * 0.60).fract();
+            if wave < 0.78 {
+                let a = (1.0 - wave / 0.78) * 0.24;
+                ui.painter().circle_stroke(Pos2::new(cx, cy + 1.0), 16.5 + wave * 7.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), (a * 255.0) as u8)));
+            }
+            // One arc wraps the tomato at the current focus fraction. No glow,
+            // no track: the open loop makes progress legible even at a glance.
+            let progress = 1.0 - t.remaining_ms() as f32 / t.focus_target_ms.max(1) as f32;
+            let start = -2.0_f32;
+            let sweep = progress.clamp(0.0, 1.0) * std::f32::consts::TAU;
+            if progress > 0.015 {
+                let n = ((sweep / 0.10).ceil() as usize).max(4);
+                let points: Vec<Pos2> = (0..=n).map(|i| {
+                    let a = start - sweep * (i as f32 / n as f32);
+                    Pos2::new(cx + 23.0 * a.cos(), cy + 1.0 + 23.0 * a.sin())
+                }).collect();
+                ui.painter().add(egui::Shape::line(points, Stroke::new(1.35, ACCENT_SOFT)));
+            }
+        }
+        // A broad, tiny wobble in the silhouette when resting would read like
+        // a bouncing notification. Instead only the leaf grows 8% on breath.
+        ui.painter().add(egui::Shape::convex_polygon(vec![
+            pt(-0.58, 0.57), pt(-0.88, 0.34), pt(-0.97, 0.02), pt(-0.91, -0.28),
+            pt(-0.69, -0.50), pt(-0.31, -0.64), pt(0.00, -0.67), pt(0.33, -0.63),
+            pt(0.68, -0.48), pt(0.89, -0.24), pt(0.97, 0.02), pt(0.87, 0.34),
+            pt(0.58, 0.57), pt(0.29, 0.68), pt(0.00, 0.72), pt(-0.31, 0.69),
+        ], body, Stroke::new(1.0, if accent { OK.gamma_multiply(0.68) } else { body })));
+        // Tomato shoulders catch a tiny warm highlight. The bright white dot
+        // is an in-line glint, not a face; a face would compete with the clock.
+        ui.painter().add(egui::Shape::convex_polygon(vec![
+            pt(-0.55, -0.26), pt(-0.41, -0.43), pt(-0.23, -0.51), pt(-0.26, -0.37), pt(-0.39, -0.24),
+        ], Color32::from_rgba_unmultiplied(255, 232, 217, if accent { 76 } else if dim { 24 } else { 53 }), Stroke::NONE));
+        ui.painter().circle_filled(pt(-0.61, -0.13), 2.2, Color32::from_rgba_unmultiplied(255, 246, 238, if accent { 78 } else { 36 }));
+        // A five-point calyx, centered and overlapping the upper silhouette.
+        let leaf_scale = if phase { 1.0 + breath * 0.065 } else { 1.0 };
+        ui.painter().add(egui::Shape::convex_polygon(vec![
+            pt(-0.23 * leaf_scale, -0.58), pt(-0.09, -0.59), pt(-0.02, -0.51), pt(0.02, -0.66),
+            pt(0.17 * leaf_scale, -0.73), pt(0.19 * leaf_scale, -0.55), pt(0.34 * leaf_scale, -0.55),
+            pt(0.23 * leaf_scale, -0.48), pt(0.01, -0.54), pt(-0.16, -0.51),
+        ], leaf, Stroke::NONE));
+        ui.painter().line_segment([pt(0.00, -0.60), pt(0.13, -0.83)], Stroke::new(2.2, leaf));
+        let _ = (salt, rice);
+        if phase {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+/// If a saved Pod expired while the window closed again before its alarm ran,
+/// acknowledge it once without counting any extra time. Trigger is stored per
+/// context and is keyed by the actual natural completion, never by Stop/Skip.
+pub fn pump_pod_end(app: &mut MptApp, ctx: &egui::Context) {
+    use crate::settings::AlarmSound;
+    let _ = app;
+    let pending = ctx.memory_mut(|m| m.data.get_temp::<Option<AlarmSound>>(crate::alarm::pod_snooze_id()));
+    if let Some(Some(sound)) = pending {
+        let armed = ctx.memory_mut(|m| m.data.remove_temp::<Option<AlarmSound>>(crate::alarm::pod_snooze_id()));
+        if let Some(Some(sound)) = armed { crate::alarm::preview(sound, ctx.clone()); }
+    }
 }
 
 fn subject_strip(app: &mut MptApp, ui: &mut Ui, rect: Rect, snap: &Snap, enabled: bool) {
@@ -648,6 +735,10 @@ fn controls(app: &mut MptApp, ui: &mut Ui, at: Pos2, snap: &Snap) {
     let busy = t.busy;
     let mut x = at.x;
     let y = at.y;
+    if t.is_pomodoro() {
+        crate::ui::study::pomodoro_controls(app, ui, &mut x, y, snap);
+        return;
+    }
 
     if !t.is_running && !t.is_resting {
         let label = if t.session_elapsed_ms > 0 {
@@ -687,6 +778,68 @@ fn controls(app: &mut MptApp, ui: &mut Ui, at: Pos2, snap: &Snap) {
         if busy {
             spinner(ui, Pos2::new(x + 7.0, y + BUTTON_HEIGHT / 2.0), 12.0, INK_FAINT);
         }
+    }
+}
+
+/// A drei-minute first movement: the shared breathing glyph above the row ticks
+/// when a focus block starts; once a Pod is ready, the action stays crisp.
+fn pomodoro_controls(app: &mut MptApp, ui: &mut Ui, x: &mut f32, y: f32, snap: &Snap) {
+    enum Look { Start, Quiet, EndFocus, Break, Resume }
+    let t = &snap.timer;
+    let busy = t.busy;
+    let ready = !t.is_running && !t.is_resting;
+    let armed = ready && (t.session_elapsed_ms > 0 || snap.settings.timer_mode != crate::settings::TimerMode::Pomodoro);
+    let _ = armed;
+    let look = if ready { Look::Start } else if t.is_resting { Look::Break } else { Look::EndFocus };
+    let label = match look { Look::Start => "Start", Look::Quiet => "Stop", Look::EndFocus => "End focus", Look::Break => "End break", Look::Resume => "Resume" };
+    let enabled = !busy && (t.is_running || t.is_resting || t.current_subject.is_some());
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font(13.0, fonts::UI_STRONG), INK);
+    let width = (galley.size().x + 52.0).max(96.0);
+    let rect = Rect::from_min_size(Pos2::new(*x, y), Vec2::new(width, BUTTON_HEIGHT));
+    let resp = ui.interact(rect, sid("mpt.pod.action"), Sense::click());
+    let h = ui.ctx().animate_bool_with_time(sid("mpt.pod.action.hover"), resp.hovered() && enabled, 0.12);
+    let press = ui.ctx().animate_bool_with_time(sid("mpt.pod.action.press"), resp.is_pointer_button_down_on() && enabled, 0.055);
+    let r = rect.shrink(press * 1.2);
+    let (bg, fg, bc) = if !enabled { (SURFACE, INK_FAINT, Color32::TRANSPARENT) }
+        else { match look {
+            Look::Start => (mix(SYNAPSE, Color32::WHITE, h), BACKGROUND, Color32::TRANSPARENT),
+            Look::EndFocus => (mix(Color32::TRANSPARENT, ACCENT, h * 0.14), INK, if h > 0.04 { LINE_STRONG } else { LINE }),
+            Look::Break => (mix(Color32::TRANSPARENT, SURFACE_RAISED, h), INK, if h > 0.04 { LINE_STRONG } else { LINE }),
+            Look::Resume | Look::Quiet => (mix(Color32::TRANSPARENT, SURFACE_RAISED, h), INK, if h > 0.04 { LINE_STRONG } else { LINE }),
+        }};
+    ui.painter().rect_filled(r, 2.0, bg);
+    if bc.a() > 0 { ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, bc), StrokeKind::Inside); }
+    if busy { spinner(ui, r.center(), 13.0, fg); } else {
+        ui.painter().galley_with_override_text_color(r.center() - galley.size() * 0.5, galley, fg);
+    }
+    if enabled { resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
+    if resp.clicked() && enabled {
+        match look {
+            Look::Start => app.send_timer(TimerCmd::Start),
+            Look::EndFocus => app.send_timer(TimerCmd::EndFocus),
+            Look::Break => app.send_timer(TimerCmd::EndBreak),
+            _ => {},
+        }
+    }
+    *x += width + 10.0;
+    // A secondary quiet stop exists only while an explicit focus is active. It
+    // aborts/saves the real elapsed span; no accidental mid-break active link.
+    if t.is_running && !busy {
+        if action_button(ui, x, y, "Stop", ButtonKind::Ghost, true, "pod-stop") {
+            app.send_timer(TimerCmd::Stop);
+        }
+    }
+    // After the sound completes, the running Pod becomes silent automatically.
+    // No persistent "Snooze" promise/state is shown; End timely ends the break.
+    // A Pomodoro has no pause by design: a glance at the clock never freezes a
+    // running block and cannot skip the break on resume.
+    if ready && t.current_subject.is_none() {
+        ui.painter().text(Pos2::new(*x + 3.0, y + BUTTON_HEIGHT * 0.5), Align2::LEFT_CENTER, "Choose a subject to begin.", font(11.0, fonts::UI), INK_FAINT);
+    }
+    if t.is_running && !busy {
+        // 25 min is the default first length; the label uses the latched target.
+        let total = t.focus_target_ms / 60_000;
+        ui.painter().text(Pos2::new(*x + 3.0, y + BUTTON_HEIGHT * 0.5), Align2::LEFT_CENTER, format!("{total} min quiet block"), font(10.5, fonts::MONO), INK_FAINT);
     }
 }
 
@@ -764,7 +917,14 @@ fn action_button(
     resp.clicked() && enabled
 }
 
+fn resp_id(ui: &Ui, tag: &str) -> Id {
+    ui.id().with(tag)
+}
+
 fn notice_line(app: &mut MptApp, ui: &mut Ui, rect: Rect, notice: &str) {
+    let close_w = 18.0;
+    let text_w = (rect.width() - 34.0 - close_w).max(20.0);
+    let galley = ui.painter().layout(notice.to_string(), font(12.0, fonts::UI), INK_DIM, text_w);
     ui.painter().text(
         Pos2::new(rect.min.x, rect.min.y + 2.0),
         Align2::LEFT_TOP,
@@ -772,14 +932,14 @@ fn notice_line(app: &mut MptApp, ui: &mut Ui, rect: Rect, notice: &str) {
         font(12.0, fonts::UI),
         INK_FAINT,
     );
-    let galley = ui.painter().layout(
-        notice.to_string(),
-        font(12.0, fonts::UI),
-        INK_DIM,
-        rect.width() - 34.0,
-    );
+    let galley = galley.with_clip_rect_intersection(Rect::from_min_size(rect.min, Vec2::new(text_w + 2.0, 24.0)));
+    let galley_id = resp_id(ui, "mpt.notice.body");
+    let resp = ui.interact(Rect::from_min_size(Pos2::new(rect.min.x + 20.0, rect.min.y), Vec2::new(text_w, 24.0)), galley_id, Sense::hover());
     ui.painter()
         .galley(Pos2::new(rect.min.x + 20.0, rect.min.y), galley, INK_DIM);
+    if resp.hovered() {
+        resp.on_hover_text(notice);
+    }
 
     let close = Rect::from_min_size(
         Pos2::new(rect.max.x - 14.0, rect.min.y),
@@ -830,6 +990,7 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
     // today's list out of view.
     let footer_h = 52.0;
     let offline_h = if snap.offline.wants_offline() { 27.0 } else { 0.0 };
+    let proxy_h = if snap.settings.proxy_enabled { 15.0 } else { 0.0 };
     let group_h = if snap.groups.groups.is_empty() {
         0.0
     } else {
@@ -837,7 +998,7 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
     };
     let list = Rect::from_min_max(
         Pos2::new(inner.min.x, inner.min.y + 18.0),
-        Pos2::new(inner.max.x, inner.max.y - footer_h - offline_h - group_h),
+        Pos2::new(inner.max.x, inner.max.y - footer_h - offline_h - proxy_h - group_h),
     );
 
     if stats.subjects.is_empty() {
@@ -1012,6 +1173,19 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
         if resp.clicked() {
             let _ = app.offline_tx.send(OfflineCmd::SetOffline(!mode));
         }
+    }
+
+    // A quiet connector line under the queue strip: enabled manual SOCKS is
+    // never mistaken for "Windows proxy is on", nor blocked by an unrelated
+    // system proxy. Only an enabled configured route gets a row here.
+    if snap.settings.proxy_enabled {
+        let y = y + 4.0;
+        ui.painter().circle_filled(Pos2::new(inner.min.x + 3.0, y + 6.0), 1.7, INK_FAINT);
+        let hint = format!("SOCKS5 · {}:{}", snap.settings.proxy_host, snap.settings.proxy_port);
+        let galley = ui.painter().layout_no_wrap(hint, font(10.0, fonts::MONO), INK_FAINT);
+        let max_w = (inner.width() - 13.0).max(40.0);
+        let text = if galley.size().x > max_w { ellipsize(ui, &format!("SOCKS5 · {}:{}", snap.settings.proxy_host, snap.settings.proxy_port), font(10.0, fonts::MONO), INK_FAINT, max_w) } else { galley };
+        ui.painter().galley(Pos2::new(inner.min.x + 12.0, y + 6.0 - text.size().y * 0.5), text, INK_FAINT);
     }
 
     // Footer: account and sign-out.
@@ -1788,8 +1962,13 @@ fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
     let subject_galley = ellipsize(ui, &title, font(11.0, fonts::UI), INK_DIM, max_text_w);
 
     // The clock, tightened by the original's -1.5 letter spacing.
+    let shown_clock = if t.is_pomodoro() {
+        format_clock((t.remaining_ms() + 999) / 1000 * 1000)
+    } else {
+        format_clock(t.session_elapsed_ms)
+    };
     let mut clock_job = egui::text::LayoutJob::simple(
-        format_clock(t.session_elapsed_ms),
+        shown_clock,
         font(34.0, fonts::MONO),
         if running { INK } else { INK_DIM },
         f32::INFINITY,
@@ -1819,7 +1998,15 @@ fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
         if running { INK } else { INK_DIM },
     );
     // Starting needs a subject; pausing and stopping always work.
-    let play_enabled = !busy && (running || resting || t.current_subject.is_some());
+    if t.is_pomodoro() && running { ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)); }
+    // Mini's first action follows the focused mode: it is the Start / gentle
+    // End focus / End break control. A small square beside it aborts a block
+    // early or closes a local break, while Stopwatch keeps its familiar pair.
+    let play_enabled = !busy && if t.is_pomodoro() {
+        running || resting || t.current_subject.is_some()
+    } else {
+        running || resting || t.current_subject.is_some()
+    };
 
     // Offline hint: a tiny dot beside the subject name, no layout shift.
     if snap.offline.offline_mode {
@@ -1866,14 +2053,12 @@ fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
         }
     }
     if play_resp.clicked() && play_enabled {
-        app.send_timer(if resting || !running {
-            TimerCmd::Start
-        } else {
-            TimerCmd::Pause
-        });
+        app.send_timer(if t.is_pomodoro() {
+            if running { TimerCmd::EndFocus } else if resting { TimerCmd::EndBreak } else { TimerCmd::Start }
+        } else if resting || !running { TimerCmd::Start } else { TimerCmd::Pause });
     }
 
-    let stop_enabled = !busy && (running || resting);
+    let stop_enabled = !busy && (t.is_pomodoro() || running || resting);
     let stop_resp = ui.interact(stop_rect, sid("mpt.mini.stop"), Sense::click());
     let stop_hover = ui.ctx().animate_bool_with_time(
         sid("mpt.mini.stop.hover"),
@@ -1892,6 +2077,10 @@ fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
         0.0,
         if stop_enabled { ACCENT } else { INK_FAINT },
     );
+    if t.is_pomodoro() && stop_enabled {
+        stop_resp.clone().on_hover_text(if resting { "End break" } else { "Save & stop" });
+        play_resp.clone().on_hover_text(if running { "End focus early" } else if resting { "End break" } else { "Start focus" });
+    }
     if stop_resp.clicked() && stop_enabled {
         app.send_timer(TimerCmd::Stop);
     }

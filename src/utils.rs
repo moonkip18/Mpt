@@ -50,16 +50,12 @@ pub mod study_date {
 
     pub fn get_study_date(now: DateTime<Local>, reset_hour: u32) -> DateTime<Local> {
         let reset = reset_hour.min(23);
-        if now.hour() < reset {
-            let prev = now - Duration::days(1);
-            return Local
-                .with_ymd_and_hms(prev.year(), prev.month(), prev.day(), 0, 0, 0)
-                .single()
-                .unwrap_or(now);
-        }
+        let day = now - Duration::hours(reset as i64);
+        // YPT's day date is the calendar date in the account's timezone, not UTC.
+        // Use the zone's midnight rather than subtracting elapsed hours (DST-safe).
         Local
-            .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
-            .single()
+            .with_ymd_and_hms(day.year(), day.month(), day.day(), 0, 0, 0)
+            .earliest()
             .unwrap_or(now)
     }
 

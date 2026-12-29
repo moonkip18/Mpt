@@ -4,6 +4,7 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 
 use crate::config::env_instance;
+use crate::network::{classify_failure, client_for, Profile, SocksRoute};
 use crate::localization::tr_msg;
 
 const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
@@ -367,10 +368,11 @@ impl GoogleOAuthService {
             |port| {
                 let redirect = format!("http://127.0.0.1:{port}");
                 format!(
-                    "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope=openid%20email%20profile&code_challenge={}&code_challenge_method=S256&state={}&prompt=select_account",
+                    "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope=openid%20email%20profile&code_challenge={}&code_challenge_method=S256&state={}&nonce={}&prompt=select_account",
                     urlencoding_encode(&client_id),
                     urlencoding_encode(&redirect),
                     urlencoding_encode(&challenge),
+                    urlencoding_encode(&expected_state),
                     urlencoding_encode(&expected_state),
                 )
             },
@@ -407,15 +409,21 @@ impl GoogleOAuthService {
             }
         }
 
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|e| OAuthException { message: e.to_string(), is_cancelled: false })?;
+        // The token request is a separate profile from the browser. Turning on
+        // MPT's SOCKS does not silently opt Google sign-in into that route.
+        let client = client_for(&Profile::Google, proxy_url)
+            .map_err(|message| OAuthException { message, is_cancelled: false })?;
         let resp = client
             .post("https://oauth2.googleapis.com/token")
             .form(&form)
             .send()
-            .map_err(|e| OAuthException { message: e.to_string(), is_cancelled: false })?;
+            .map_err(|e| OAuthException { message: classify_failure(proxy_url, &e), is_cancelled: false })?;
+        if !resp.status().is_success() {
+            return Err(OAuthException {
+                message: format!("Google sign-in returned HTTP {}.", resp.status().as_u16()),
+                is_cancelled: false,
+            });
+        }
         let token_data: serde_json::Value = resp
             .json()
             .unwrap_or(serde_json::Value::Object(Default::default()));
@@ -439,8 +447,8 @@ impl GoogleOAuthService {
             return Err(OAuthException { message: error_desc, is_cancelled: false });
         };
 
-        let payload = OAuthPkce::decode_jwt_payload(&id_token)
-            .map_err(|e| OAuthException { message: e, is_cancelled: false })?;
+        let payload = validate_id_token(&id_token, &self.client_id, proxy_url, &expected_state)
+            .map_err(|message| OAuthException { message, is_cancelled: false })?;
         let social_id = payload.get("sub").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let email = payload.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let name = payload
@@ -457,6 +465,130 @@ impl GoogleOAuthService {
 
         Ok(OAuthUserInfo { provider: "Google".into(), social_id, email, name })
     }
+}
+
+/// Verify a Google ID token against signing keys and bind it to this client and
+/// this login. A response from the token endpoint alone does not make an
+/// arbitrary unsigned `sub` safe to pass into YPT's social sign-in API.
+fn validate_id_token(token: &str, client_id: &str, socks: Option<&SocksRoute>, nonce: &str) -> Result<serde_json::Value, String> {
+    let fetched = client_for(&Profile::Google, socks)
+        .and_then(|client| {
+            client.get("https://www.googleapis.com/oauth2/v3/certs").send()
+                .map_err(|e| classify_failure(socks, &e))
+        })
+        .and_then(|response| {
+            if !response.status().is_success() {
+                return Err(format!("Google key lookup returned HTTP {}.", response.status().as_u16()));
+            }
+            response.json::<serde_json::Value>().map_err(|_| "Google returned invalid signing keys.".to_string())
+        });
+    let now = chrono::Utc::now().timestamp();
+    let mut cache = JWKS.lock().unwrap_or_else(|e| e.into_inner());
+    match fetched {
+        Ok(keys) if keys.get("keys").is_some_and(|k| k.is_array()) => {
+            let fresh = keys["keys"].as_array().cloned().unwrap_or_default();
+            // This response came over TLS from Google's fixed cert endpoint.
+            // Use its signing keys for this login and keep them as fallback.
+            let result = validate_google_id_token(token, client_id, &fresh, &[], &now, Some(nonce));
+            *cache = Some(JwksCache { fetched_at: now, keys: fresh.clone() });
+            result
+        }
+        Err(_) if cache.as_ref().is_some_and(|c| now.saturating_sub(c.fetched_at) < 600) => {
+            let keys = cache.as_ref().unwrap().keys.clone();
+            validate_google_id_token(token, client_id, &[], &keys, now, Some(nonce))
+        }
+        Ok(keys) => {
+            // Some valid responses have no explicit key list when a key was
+            // rotated; cached signatures still work for up to ten minutes.
+            if let Some(keys) = cache.as_ref().filter(|c| now.saturating_sub(c.fetched_at) < 600).map(|c| c.keys.clone()) {
+                validate_google_id_token(token, client_id, &[], &keys, now, Some(nonce))
+            } else {
+                Err("Google returned no signing keys.".into())
+            }
+        }
+        Err(message) => Err(message),
+    }
+}
+
+struct JwksCache {
+    fetched_at: i64,
+    keys: Vec<serde_json::Value>,
+}
+
+static JWKS: std::sync::Mutex<Option<JwksCache>> = std::sync::Mutex::new(None);
+
+fn validate_google_id_token(
+    token: &str,
+    client_id: &str,
+    fetched_keys: &[serde_json::Value],
+    cached_keys: &[serde_json::Value],
+    now: i64,
+    expected_nonce: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    use base64::Engine;
+    use ring::rsa::RsaPublicKeyComponents;
+    use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_3072_8192_SHA384, RsaParameters};
+    let invalid = || "Google identity could not be verified. Try signing in again.".to_string();
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 || client_id.is_empty() {
+        return Err(invalid());
+    }
+    let decode = |part: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(part).map_err(|_| invalid());
+    let header: serde_json::Value = serde_json::from_slice(&decode(parts[0])?).map_err(|_| invalid())?;
+    let payload: serde_json::Value = serde_json::from_slice(&decode(parts[1])?).map_err(|_| invalid())?;
+    let signature = decode(parts[2])?;
+    if header.get("alg").and_then(|v| v.as_str()) != Some("RS256") {
+        return Err(invalid());
+    }
+    if header.get("typ").and_then(|v| v.as_str()).is_some_and(|typ| typ != "JWT") {
+        return Err(invalid());
+    }
+    let Some(kid) = header.get("kid").and_then(|v| v.as_str()) else { return Err(invalid()); };
+    let key = fetched_keys.iter().chain(cached_keys.iter()).find(|k| {
+        k.get("kid").and_then(|v| v.as_str()) == Some(kid)
+            && k.get("use").and_then(|v| v.as_str()).is_none_or(|value| value == "sig")
+            && k.get("alg").and_then(|v| v.as_str()).is_none_or(|alg| alg == "RS256")
+    }).ok_or_else(invalid)?;
+    let Some(n) = key.get("n").and_then(|v| v.as_str()) else { return Err(invalid()); };
+    let Some(e) = key.get("e").and_then(|v| v.as_str()) else { return Err(invalid()); };
+    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(n).map_err(|_| invalid())?;
+    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(e).map_err(|_| invalid())?;
+    if n.len() < 256 || n.len() > 1024 {
+        return Err(invalid());
+    }
+    let params: &RsaParameters = if n.len() > 384 { &RSA_PKCS1_3072_8192_SHA384 } else { &RSA_PKCS1_2048_8192_SHA256 };
+    let signed = format!("{}.{}", parts[0], parts[1]);
+    RsaPublicKeyComponents { n: n.as_slice(), e: e.as_slice() }
+        .verify(params, signed.as_bytes(), &signature).map_err(|_| invalid())?;
+
+    let iss = payload.get("iss").and_then(|v| v.as_str());
+    if !matches!(iss, Some("https://accounts.google.com") | Some("accounts.google.com")) {
+        return Err(invalid());
+    }
+    let aud_ok = match payload.get("aud") {
+        Some(serde_json::Value::String(id)) => id == client_id,
+        Some(serde_json::Value::Array(ids)) => ids.len() == 1 && ids[0].as_str() == Some(client_id),
+        _ => false,
+    };
+    if !aud_ok {
+        return Err(invalid());
+    }
+    if let Some(azp) = payload.get("azp").and_then(|v| v.as_str()) {
+        if azp != client_id { return Err(invalid()); }
+    }
+    let exp = payload.get("exp").and_then(|v| v.as_i64()).ok_or_else(invalid)?;
+    let iat = payload.get("iat").and_then(|v| v.as_i64()).ok_or_else(invalid)?;
+    // Small skew covers small clock differences; don't accept expired tokens.
+    if now >= exp.saturating_add(60) || iat > now.saturating_add(60) {
+        return Err(invalid());
+    }
+    if payload.get("sub").and_then(|v| v.as_str()).is_none_or(str::is_empty) {
+        return Err(invalid());
+    }
+    if payload.get("nonce").and_then(|v| v.as_str()) != expected_nonce {
+        return Err(invalid());
+    }
+    Ok(payload)
 }
 
 pub fn urlencoding_encode(s: &str) -> String {
