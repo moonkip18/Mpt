@@ -339,13 +339,13 @@ impl AuthController {
         }
     }
 
-    fn sign_up_google(&self, nickname: &str, category_id: i64, country_id: i64) {
+    fn sign_up_google(&mut self, nickname: &str, category_id: i64, country_id: i64) {
         let Some(pending) = self.pending_google.clone() else {
             self.set_loading(false);
             return;
         };
         self.set_loading(true);
-        match self.repo.sign_up_with_social(
+        let result = self.repo.sign_up_with_social(
             &pending.provider,
             &pending.social_id,
             &pending.email,
@@ -354,7 +354,9 @@ impl AuthController {
             country_id,
             category_id,
             DEFAULT_LANGUAGE,
-        ) {
+        );
+        self.pending_google = None;
+        match result {
             Ok(user) => self.set_user(user),
             Err(AuthFlowError::Shown(e)) => self.set_error(self.format_error(&e)),
             Err(AuthFlowError::SignUpRequired(_)) => {

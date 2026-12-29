@@ -346,6 +346,7 @@ impl GoogleOAuthService {
     pub fn authenticate(
         &mut self,
         timeout: std::time::Duration,
+        proxy_url: Option<&SocksRoute>,
     ) -> Result<OAuthUserInfo, OAuthException> {
         if self.client_id.is_empty() {
             return Err(OAuthException {
@@ -489,7 +490,7 @@ fn validate_id_token(token: &str, client_id: &str, socks: Option<&SocksRoute>, n
             let fresh = keys["keys"].as_array().cloned().unwrap_or_default();
             // This response came over TLS from Google's fixed cert endpoint.
             // Use its signing keys for this login and keep them as fallback.
-            let result = validate_google_id_token(token, client_id, &fresh, &[], &now, Some(nonce));
+            let result = validate_google_id_token(token, client_id, &fresh, &[], now, Some(nonce));
             *cache = Some(JwksCache { fetched_at: now, keys: fresh.clone() });
             result
         }
@@ -526,8 +527,8 @@ fn validate_google_id_token(
     expected_nonce: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     use base64::Engine;
-    use ring::rsa::RsaPublicKeyComponents;
-    use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_3072_8192_SHA384, RsaParameters};
+    use ring::rsa::PublicKeyComponents;
+    use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaParameters};
     let invalid = || "Google identity could not be verified. Try signing in again.".to_string();
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 || client_id.is_empty() {
@@ -556,9 +557,9 @@ fn validate_google_id_token(
     if n.len() < 256 || n.len() > 1024 {
         return Err(invalid());
     }
-    let params: &RsaParameters = if n.len() > 384 { &RSA_PKCS1_3072_8192_SHA384 } else { &RSA_PKCS1_2048_8192_SHA256 };
+    let params: &RsaParameters = &RSA_PKCS1_2048_8192_SHA256;
     let signed = format!("{}.{}", parts[0], parts[1]);
-    RsaPublicKeyComponents { n: n.as_slice(), e: e.as_slice() }
+    PublicKeyComponents { n: n.as_slice(), e: e.as_slice() }
         .verify(params, signed.as_bytes(), &signature).map_err(|_| invalid())?;
 
     let iss = payload.get("iss").and_then(|v| v.as_str());

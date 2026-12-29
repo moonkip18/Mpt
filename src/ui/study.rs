@@ -38,6 +38,9 @@ fn sid(name: impl std::hash::Hash + std::fmt::Debug) -> Id {
 /// code never holds it.
 struct Snap {
     timer: TimerState,
+    /// Monotonic time captured with this frame; the running countdown reads
+    /// the wall-clock anchor only when refreshed, not every paint.
+    frame_time: f64,
     offline: OfflineSyncState,
     groups: GroupsState,
     user_name: String,
@@ -45,10 +48,11 @@ struct Snap {
     settings: crate::settings::SettingsState,
 }
 
-fn snapshot(app: &MptApp) -> Snap {
+fn snapshot(app: &MptApp, frame_time: f64) -> Snap {
     let guard = app.shared.lock().unwrap_or_else(|e| e.into_inner());
     Snap {
         timer: guard.timer.clone(),
+        frame_time,
         offline: guard.offline.clone(),
         groups: guard.groups.clone(),
         user_name: guard
@@ -122,7 +126,7 @@ pub fn home_screen(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui) {
         let _ = app.offline_tx.send(OfflineCmd::LoadPending);
     }
 
-    let snap = snapshot(app);
+    let snap = snapshot(app, ui.input(|i| i.time));
     if app.is_mini {
         mini_body(app, ui, &snap);
     } else {
@@ -314,8 +318,14 @@ fn clock_block(ui: &mut Ui, at: Pos2, width: f32, room: f32, snap: &Snap) {
     // Remaining time in a Pod, elapsed time in a Stopwatch. Ceil the display
     // to the next visible second so a new focus opens at 25:00 (not 24:59).
     let (clock_str, big) = if t.is_pomodoro() {
-        let remaining = (t.remaining_ms() + 999) / 1000;
-        (format_clock(remaining * 1000), true)
+        let clock = if t.is_running {
+            let live = t.session_elapsed_ms + ((ui.input(|i| i.time) - snap.frame_time).max(0.0) * 1000.0) as i64;
+            let visible_ms = if t.session_elapsed_ms < t.focus_target_ms { live.max(t.session_elapsed_ms) } else { t.session_elapsed_ms };
+            (t.focus_target_ms - visible_ms).max(0) + 999
+        } else {
+            t.remaining_ms() + 999
+        };
+        (format_clock((clock / 1000) * 1000), true)
     } else {
         (format_clock(t.session_elapsed_ms), false)
     };
@@ -399,7 +409,7 @@ pub fn pump_pod_end(app: &mut MptApp, ctx: &egui::Context) {
     use crate::settings::AlarmSound;
     let _ = app;
     let pending = ctx.memory_mut(|m| m.data.get_temp::<AlarmSound>(crate::alarm::pod_snooze_id()));
-    if let Some(sound) = pending {
+    if pending.is_some() {
         let armed = ctx.memory_mut(|m| m.data.remove_temp::<AlarmSound>(crate::alarm::pod_snooze_id()));
         if let Some(sound) = armed { crate::alarm::preview(sound, ctx.clone()); }
     }
@@ -736,7 +746,7 @@ fn controls(app: &mut MptApp, ui: &mut Ui, at: Pos2, snap: &Snap) {
     let mut x = at.x;
     let y = at.y;
     if t.is_pomodoro() {
-        crate::ui::study::pomodoro_controls(app, ui, &mut x, y, snap);
+        pomodoro_controls(app, ui, &mut x, y, snap);
         return;
     }
 
@@ -788,8 +798,6 @@ fn pomodoro_controls(app: &mut MptApp, ui: &mut Ui, x: &mut f32, y: f32, snap: &
     let t = &snap.timer;
     let busy = t.busy;
     let ready = !t.is_running && !t.is_resting;
-    let armed = ready && (t.session_elapsed_ms > 0 || snap.settings.timer_mode != crate::settings::TimerMode::Pomodoro);
-    let _ = armed;
     let look = if ready { Look::Start } else if t.is_resting { Look::Break } else { Look::EndFocus };
     let label = match look { Look::Start => "Start", Look::Quiet => "Stop", Look::EndFocus => "End focus", Look::Break => "End break", Look::Resume => "Resume" };
     let enabled = !busy && (t.is_running || t.is_resting || t.current_subject.is_some());
@@ -932,10 +940,9 @@ fn notice_line(app: &mut MptApp, ui: &mut Ui, rect: Rect, notice: &str) {
         font(12.0, fonts::UI),
         INK_FAINT,
     );
-    let galley = galley.with_clip_rect_intersection(Rect::from_min_size(rect.min, Vec2::new(text_w + 2.0, 24.0)));
     let galley_id = resp_id(ui, "mpt.notice.body");
     let resp = ui.interact(Rect::from_min_size(Pos2::new(rect.min.x + 20.0, rect.min.y), Vec2::new(text_w, 24.0)), galley_id, Sense::hover());
-    ui.painter()
+    ui.painter().with_clip_rect(Rect::from_min_size(Pos2::new(rect.min.x + 19.0, rect.min.y), Vec2::new(text_w, 24.0)))
         .galley(Pos2::new(rect.min.x + 20.0, rect.min.y), galley, INK_DIM);
     if resp.hovered() {
         resp.on_hover_text(notice);
@@ -1930,6 +1937,63 @@ fn ellipsize(
 
 // ----------------------------------------------------------------- mini player
 
+/// The compact player keeps *both* actions useful in Pomodoro: a primary
+/// focus/break control with the precise remaining clock, and a quiet Stop square
+/// for saving a focus span early or closing a break. No silent nudge-pause mode.
+fn mini_pomodoro(app: &mut MptApp, ui: &mut Ui, inner: &Rect, snap: &Snap) {
+    let t = &snap.timer;
+    let running = t.is_running;
+    let resting = t.is_resting;
+    let now = ui.input(|i| i.time);
+    let live_remaining = if t.is_running {
+        let milliseconds = t.session_elapsed_ms + ((now - snap.frame_time).max(0.0) * 1000.0) as i64;
+        (t.focus_target_ms - milliseconds).max(0) + 999
+    } else {
+        t.remaining_ms() + 999
+    };
+    let title = t.current_subject.as_ref().map(|s| s.title.clone()).unwrap_or_else(|| "No subject".into());
+    let controls_w = 74.0;
+    let title_galley = ellipsize(ui, &title, font(11.0, fonts::UI), INK_DIM, (inner.width() - controls_w).max(40.0));
+    let mut job = egui::text::LayoutJob::simple(format_clock((live_remaining / 1000) * 1000), font(34.0, fonts::MONO), if running { INK } else { INK_DIM }, f32::INFINITY);
+    job.sections[0].format.extra_letter_spacing = -1.5;
+    let clock = ui.painter().layout_job(job);
+    let block_h = title_galley.size().y + 2.0 + clock.size().y;
+    let top = inner.center().y - block_h * 0.5;
+    if running { ui.painter().circle_filled(Pos2::new(inner.min.x + 2.0, top + title_galley.size().y * 0.5), 2.0, ACCENT); }
+    ui.painter().galley(Pos2::new(inner.min.x, top), title_galley, INK_DIM);
+    ui.painter().galley(Pos2::new(inner.min.x, top + title_galley.size().y + 2.0), clock, if running { INK } else { INK_DIM });
+    let y = inner.center().y - 18.0;
+    let toggle = Rect::from_min_size(Pos2::new(inner.max.x - 72.0, y), Vec2::splat(36.0));
+    let stop = Rect::from_min_size(Pos2::new(inner.max.x - 36.0, y), Vec2::splat(36.0));
+    let mutable = !t.busy && (running || resting || t.current_subject.is_some());
+    let r = ui.interact(toggle, sid("mpt.mini.pod.toggle"), Sense::click());
+    let h = ui.ctx().animate_bool_with_time(sid("mpt.mini.pod.toggle.hover"), r.hovered() && mutable, 0.12);
+    if h > 0.002 { ui.painter().rect_filled(toggle, 2.0, mix(Color32::TRANSPARENT, LINE, h)); }
+    let ink = mix(INK_FAINT, INK, if mutable { h.max(0.35) } else { 0.0 });
+    let c = toggle.center();
+    if resting || !running {
+        ui.painter().add(egui::Shape::convex_polygon(vec![
+            Pos2::new(c.x - 4.0, c.y - 6.0), Pos2::new(c.x - 4.0, c.y + 6.0), Pos2::new(c.x + 6.0, c.y),
+        ], ink, Stroke::NONE));
+    } else {
+        for dx in [-4.0, 1.5] { ui.painter().rect_filled(Rect::from_min_size(Pos2::new(c.x + dx, c.y - 6.0), Vec2::new(2.5, 12.0)), 0.0, ink); }
+    }
+    if mutable && r.hovered() { r.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
+    if mutable && r.clicked() {
+        app.send_timer(if running { TimerCmd::EndFocus } else if resting { TimerCmd::EndBreak } else { TimerCmd::Start });
+    }
+    r.on_hover_text(if running { "End focus early" } else if resting { "End break" } else { "Begin a quiet focus block" });
+    let s_enabled = !t.busy && (running || resting);
+    let s = ui.interact(stop, sid("mpt.mini.pod.stop"), Sense::click());
+    let sh = ui.ctx().animate_bool_with_time(sid("mpt.mini.pod.stop.hover"), s.hovered() && s_enabled, 0.12);
+    if sh > 0.002 { ui.painter().rect_filled(stop, 2.0, mix(Color32::TRANSPARENT, ACCENT_SOFT, sh)); }
+    ui.painter().rect_filled(Rect::from_center_size(stop.center(), Vec2::splat(10.0)), 0.0, if s_enabled { ACCENT } else { INK_FAINT });
+    if s_enabled && s.hovered() { s.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
+    if s_enabled && s.clicked() { app.send_timer(TimerCmd::Stop); }
+    s.on_hover_text(if resting { "End break" } else { "Stop & save study" });
+    if running { ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)); }
+}
+
 fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
     let body = ui.available_rect_before_wrap();
     if body.width() < 40.0 || body.height() < 30.0 {
@@ -1941,6 +2005,10 @@ fn mini_body(app: &mut MptApp, ui: &mut Ui, snap: &Snap) {
         Pos2::new(body.max.x - 12.0, body.max.y - 12.0),
     );
     let t = &snap.timer;
+    if t.is_pomodoro() {
+        mini_pomodoro(app, ui, &inner, snap);
+        return;
+    }
     let running = t.is_running;
     let resting = t.is_resting;
     let busy = t.busy;

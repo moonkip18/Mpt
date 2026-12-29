@@ -4,6 +4,7 @@
 
 use std::f64::consts::PI;
 use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -19,10 +20,12 @@ unsafe extern "system" {
 /// A pause marks the end of a chime in-app. Preview, natural completion and
 /// Stop share one slot so a preview cannot later interrupt a real alarm.
 static SOUND: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+static TOKEN: AtomicU64 = AtomicU64::new(0);
 
 fn play(sound: AlarmSound, finish_after: Duration, wake_on_finish: impl FnOnce(AlarmSound) + Send + 'static) {
     std::thread::spawn(move || {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let token = TOKEN.fetch_add(1, Ordering::Relaxed) + 1;
         // Sound is rendered in-process. Windows only receives a temporary WAV
         // path or an exact PCM buffer, so old file caches cannot affect the preset.
         if let Ok(mut slot) = SOUND.try_lock() {
@@ -32,20 +35,21 @@ fn play(sound: AlarmSound, finish_after: Duration, wake_on_finish: impl FnOnce(A
         // A newer preview or Stop dismisses this wait immediately. A finished
         // chime stays silent; dropping it does not request a system sound.
         let _ = rx.recv_timeout(finish_after);
-        if is_current(&tx) {
+        if is_current(token) {
             stop_sound();
         }
         wake_on_finish(sound);
     });
 }
 
-fn is_current(tx: &std::sync::mpsc::Sender<()>) -> bool {
-    SOUND.try_lock().is_ok_and(|slot| slot.as_ref().is_some_and(|current| current.same_channel(tx)))
+fn is_current(token: u64) -> bool {
+    SOUND.try_lock().is_ok() && TOKEN.load(Ordering::Relaxed) == token
 }
 
 fn replace_sound() {
     if let Ok(mut slot) = SOUND.try_lock() {
         *slot = None;
+        TOKEN.fetch_add(1, Ordering::Relaxed);
         stop_sound();
     }
 }

@@ -321,6 +321,11 @@ mod route_tests {
     #[test]
     fn proxy_switching_recycles_pool_and_off_keeps_the_saved_endpoint() {
         let store = Arc::new(Mutex::new(Store::in_memory()));
+        {
+            let mut s = store.lock().unwrap();
+            s.secure_set(KEY_JWT_TOKEN, "offline-test-placeholder");
+            s.prefs_set_string(KEY_JWT_TOKEN, "offline-test-placeholder");
+        }
         let api = ApiClient::with_base_url(store.clone(), "http://127.0.0.1:1");
         assert_eq!(api.selected_route(), None);
         api.prepare();
@@ -365,6 +370,8 @@ mod route_tests {
         let store = Arc::new(Mutex::new(Store::in_memory()));
         {
             let mut s = store.lock().unwrap();
+            s.secure_set(KEY_JWT_TOKEN, "offline-test-placeholder");
+            s.prefs_set_string(KEY_JWT_TOKEN, "offline-test-placeholder");
             s.prefs_set_bool("mpt_socks5_enabled", false);
             s.prefs_set_string("mpt_socks5_host", "127.0.0.1");
             s.prefs_set_int("mpt_socks5_port", proxy_addr.port() as i64);

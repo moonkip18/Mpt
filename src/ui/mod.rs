@@ -430,9 +430,8 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         app.obscure_password = !app.obscure_password;
     }
 
-    // OAuth uses the regular browser. A single quiet divider + third action
-    // is enough hierarchy; the Google mark is painted locally (no CDN asset).
-    // It stays purposeful and carries no forbidden custom-client branding.
+    // OAuth uses the regular browser. The Google mark is painted locally (no
+    // CDN asset), with identical hierarchy to the sign-in button above it.
     if app.google_enabled {
         let oauth = rect(10.0, 42.0);
         let g = ui.interact(oauth, sid("mpt.login.google"), Sense::click());
@@ -472,7 +471,8 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         );
         ui.painter().circle_filled(dot_rect.center(), 2.0, ACCENT);
         let galley = ui.painter().layout(err.to_string(), font(12.0, fonts::UI), ACCENT, err_rect.width() - 17.0);
-        ui.painter().galley(Rect::from_min_size(Pos2::new(err_rect.min.x + 17.0, err_rect.min.y + 1.0), Vec2::new(galley.size().x, 24.0)).min, galley.with_clip_rect_intersection(Rect::from_min_size(err_rect.min, Vec2::new(err_rect.width() - 14.0, 24.0))), ACCENT);
+        ui.painter().with_clip_rect(Rect::from_min_size(err_rect.min, Vec2::new(err_rect.width(), 24.0)))
+            .galley(Pos2::new(err_rect.min.x + 17.0, err_rect.min.y + 1.0), galley, ACCENT);
     }
 
     // Primary action.

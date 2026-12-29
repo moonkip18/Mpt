@@ -224,7 +224,7 @@ impl ProxyCheckState {
     /// concurrent switch change can neither alter nor invalidate what is probed.
     pub fn start(&mut self, enabled: bool, route: Option<SocksRoute>, editing_form: bool) -> Option<(u64, String, bool, Option<SocksRoute>)> {
         let token = if enabled {
-            let route = route?;
+            let route = route.as_ref()?;
             format!("proxy:{}", route.url())
         } else {
             Self::route_key(None)

@@ -54,29 +54,6 @@ impl SettingsDraft {
         draft
     }
 
-    fn poll_result(app: &mut MptApp, ctx: &egui::Context, route: Option<SocksRoute>) -> bool {
-        let (generation, token, _, _) = app.proxy_test.lock().unwrap_or_else(|e| e.into_inner())
-            .start(route.is_some(), route, true).unwrap_or((0, String::new(), true, None));
-        if token.is_empty() && route.is_none() {
-            // Clear any stale result when the draft becomes invalid.
-            app.proxy_test.lock().unwrap_or_else(|e| e.into_inner()).clear_result();
-            return true;
-        }
-        let profile = test_profile(route);
-        let slot = app.proxy_test.clone();
-        let repaint = ctx.clone();
-        std::thread::spawn(move || {
-            let result = test_connection(&profile, match &profile {
-                crate::network::Profile::ConnectionTest { route, .. } => route.as_ref(),
-                _ => None,
-            });
-            if slot.lock().unwrap_or_else(|e| e.into_inner()).finish(generation, result) {
-                repaint.request_repaint();
-            }
-        });
-        true
-    }
-
     pub fn validation_error(&self, base: &SettingsState) -> Result<SettingsState, String> {
         SettingsState::from_editor(
             base, self.timer_mode, &self.focus, &self.pause,
@@ -107,7 +84,6 @@ impl SettingsDraft {
 /// replies from labeling a changed draft as connected or failed.
 pub fn pump_proxy_check(app: &mut MptApp, ctx: &egui::Context) {
     if !app.settings_open { return; }
-    if !app.settings_draft.advanced { return; }
     let state = app.proxy_test.lock().unwrap_or_else(|e| e.into_inner());
     if state.is_testing() { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
 }
@@ -116,17 +92,15 @@ pub fn pump_proxy_check(app: &mut MptApp, ctx: &egui::Context) {
 /// bypasses the current saved proxy for direct mode, even if the system has an
 /// unrelated proxy setting. SOCKS hostnames are resolved by the remote proxy.
 pub fn start_provider_probe(app: &mut MptApp, ctx: &egui::Context, enabled: bool, route: Option<SocksRoute>) {
-    let Some((generation, _, _, route)) = app.proxy_test.lock().unwrap_or_else(|e| e.into_inner())
+    let Some((generation, token, _, route)) = app.proxy_test.lock().unwrap_or_else(|e| e.into_inner())
         .start(enabled, route, true) else { return; };
     let slot = app.proxy_test.clone();
-    let profile = test_profile(if enabled { route } else { None });
+    let (profile, _, socks) = test_profile(if enabled { route } else { None });
     let repaint = ctx.clone();
     std::thread::spawn(move || {
-        let outcome = test_connection(&profile, match &profile {
-            crate::network::Profile::ConnectionTest { route, .. } => route.as_ref(),
-            _ => None,
-        });
-        if slot.lock().unwrap_or_else(|e| e.into_inner()).finish(generation, outcome) {
+        let outcome = test_connection(&profile, socks.as_ref());
+        let result = if token == "automatic:system-or-direct" { crate::network::TestResult { ok: false, message: "Turn on YPT proxy to test SOCKS5.".into() } } else { outcome };
+        if slot.lock().unwrap_or_else(|e| e.into_inner()).finish(generation, result) {
             repaint.request_repaint();
         }
     });
@@ -309,8 +283,6 @@ fn sparkle(ui: &Ui, center: Pos2, radius: f32, color: Color32, fill: bool) {
 }
 
 fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
-    // Toast mirror: the very same focus-complete sound preview is used in the
-    // settings drawer, so at least a preview message confirms the choice.
     let mut apply_mode: Option<TimerMode> = None;
     let mut changed_mode = app.settings_draft.timer_mode;
     let mut mode_locked = false;
@@ -320,7 +292,6 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     let mut ping = false;
     let mut new_hour_wanted: Option<i64> = None;
     let tz_initial = app.settings.timezone.clone();
-    let mut snow_toggle_wanted: Option<bool> = None;
     let mut snow_density_wanted: Option<i64> = None;
     let mut snow_opacity_wanted: Option<i64> = None;
     let mut google_toggle_wanted: Option<bool> = None;
@@ -337,10 +308,10 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     if close_resp.hovered() { close_resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
     if close_resp.clicked() { *close_clicked = true; }
 
+    ui.add_space(24.0);
     if let Some(error) = &app.settings_draft.error {
         ui.painter().text(Pos2::new(0.0, 27.0), Align2::LEFT_TOP, error, font(10.0, fonts::UI), ACCENT);
     }
-    ui.add_space(HEAD_H + 6.0);
     paint_rule(ui);
     ui.add_space(12.0);
 
@@ -360,7 +331,6 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
 
     ui.add_space(8.0);
     let (fields, _) = ui.allocate_exact_size(Vec2::new(SHEET_W, 48.0), Sense::hover());
-    ui.painter().text(Pos2::new(fields.min.x + 183.0, fields.min.y + 29.0), Align2::LEFT_CENTER, "minutes", font(10.0, fonts::UI), INK_FAINT);
     for (i, (label, value, hint, is_focus, id)) in [
         ("FOCUS", &mut app.settings_draft.focus, "1–360", true, sid("mpt.settings.focus")),
         ("REST", &mut app.settings_draft.pause, "1–180", false, sid("mpt.settings.pause")),
@@ -391,7 +361,6 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
 
     let sound_on = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).alarm_sound_enabled;
     let note_on = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).alarm_notification_enabled;
-    let cues_y = ui.cursor().top();
     let (cues, _) = ui.allocate_exact_size(Vec2::new(SHEET_W, 28.0), Sense::hover());
     let left_cue = Rect::from_min_size(Pos2::new(cues.min.x, cues.min.y + 2.0), Vec2::new(97.0, 24.0));
     let right_cue = Rect::from_min_size(Pos2::new(cues.min.x + 107.0, cues.min.y + 2.0), Vec2::new(108.0, 24.0));
@@ -406,8 +375,8 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     }
 
     let wiring = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let palette_on = wiring.alarm_sound_enabled;
     ui.add_space(4.0);
-    let palette_on = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).alarm_sound_enabled;
     let sounds_w = 163.0;
     let (picker, picker_resp) = ui.allocate_exact_size(Vec2::new(sounds_w, 27.0), Sense::click());
     let pick_hover = ui.ctx().animate_bool_with_time(sid("mpt.settings.palette.trigger"), picker_resp.hovered() && palette_on, 0.12);
@@ -439,6 +408,9 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     }
     if preview_resp.clicked() || sound_changed {
         if palette_on { alarm::preview(pick, ui.ctx().clone()); }
+    }
+    if app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).alarm_sound != pick {
+        app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).alarm_sound = pick;
     }
     let edited = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if edited.alarm_sound != wiring.alarm_sound
@@ -557,7 +529,8 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
         ui.painter().text(minus.center(), Align2::CENTER_CENTER, "−", font(13.0, fonts::UI), if m.hovered() { INK } else { INK_FAINT });
         ui.painter().text(plus.center(), Align2::CENTER_CENTER, "+", font(13.0, fonts::UI), if p.hovered() { INK } else { INK_FAINT });
         ui.painter().text(stepper.center(), Align2::CENTER_CENTER, format!("{:02}:00", hour), font(11.0, fonts::MONO), INK_DIM);
-        if m.hovered() || p.hovered() { m.on_hover_cursor(egui::CursorIcon::PointingHand); }
+        if m.hovered() { m.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
+        if p.hovered() { p.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
         let new_hour = if m.clicked() { (hour - 1).rem_euclid(24) } else if p.clicked() { (hour + 1).rem_euclid(24) } else { hour };
         if new_hour != hour { new_hour_wanted = Some(new_hour); }
         ui.add_space(26.0);
@@ -699,7 +672,7 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
         ui.ctx().request_repaint();
         let _ = error;
     }
-    let _ = (new_hour_wanted, snow_toggle_wanted, snow_density_wanted, snow_opacity_wanted, google_toggle_wanted);
+    let _ = (new_hour_wanted, snow_density_wanted, snow_opacity_wanted, google_toggle_wanted);
 }
 
 fn truncate_label(text: &str, max: f32, size: f32) -> String {

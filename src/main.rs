@@ -300,18 +300,9 @@ impl MptApp {
         }
     }
 
-    /// Retire an old worker and wait for its thread to finish, so the next
-    /// sign-in starts a clean timer with the newly saved routing/settings.
-    fn retire_timer_and_wait(&self) {
-        let Some(tx) = self.timer_tx.lock().ok().and_then(|mut tx| tx.take()) else { return; };
-        let (reply, ready) = std::sync::mpsc::channel();
-        if tx.send(crate::timer::TimerCmd::ShutdownAndJoin(reply)).is_err() {
-            return;
-        }
-        // Normal Stop can be up to HTTP timeout + polling; wait only a short
-        // frame-safety budget here when switching identity while UI remains live.
-        let _ = ready.recv_timeout(Duration::from_millis(1200));
-    }
+    /// The timer sends its receipt at the end of a trusted auth lane. Keep
+    /// shutdown on the same command stream: no waiting on the UI thread and no
+    /// blind timeout moving an old request into the next account.
 
     pub fn toggle_mini(&mut self, ctx: &egui::Context) {
         if !self.is_mini {
