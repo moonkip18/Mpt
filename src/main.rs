@@ -106,6 +106,9 @@ pub struct MptApp {
     pub(crate) proxy_test: Arc<Mutex<ProxyCheckState>>,
     pub(crate) settings_draft: ui::settings_dot::SettingsDraft,
     pub(crate) alarm_palette_open: bool,
+    /// Screen rect of the open chime picker, so the sheet's click-outside
+    /// dismissal does not treat a picker click as a click outside the sheet.
+    pub(crate) alarm_palette_rect: Option<egui::Rect>,
     pub(crate) store: Arc<Mutex<store::Store>>,
 
     // Study-screen overlays.
@@ -253,6 +256,7 @@ impl MptApp {
             proxy_test,
             settings_draft,
             alarm_palette_open: false,
+            alarm_palette_rect: None,
             store: store.clone(),
             last_update_check: Some(Instant::now()),
             positioned: false,

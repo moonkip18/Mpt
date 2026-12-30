@@ -351,18 +351,32 @@ fn clock_block(ui: &mut Ui, at: Pos2, width: f32, room: f32, snap: &Snap) {
     );
     if big && t.is_pomodoro() {
         // Deliberate stillness: a small tomato in the unused upper-right of
-        // the clock block, breathing once per four-second cycle. The clock
-        // stays on the left so no content jumps as focus ticks or rounds.
+        // the clock block, breathing once per 3.2 s cycle. It is drawn in the
+        // app's own palette — a muted ACCENT body, cool ink leaf and glint, no
+        // warm/green cartoon tones — so it sits in the dark UI like the red
+        // accent dots and buttons elsewhere.
         let cx = at.x + width - 30.0;
         let cy = top + 97.0;
         let time = ui.input(|i| i.time) as f32;
         let (phase, accent, dim) = (t.is_running, t.is_resting, t.session_elapsed_ms == 0);
         let breath = if phase { (time * std::f32::consts::TAU / 3.2).sin() * 0.5 + 0.5 } else { 0.0 };
         let squash = if phase { [1.0 - breath * 0.025, 1.0 + breath * 0.05] } else { [1.0, 1.0] };
-        let salt = if accent { OK } else if dim { INK_FAINT } else { ACCENT };
-        let rice = if accent { OK.gamma_multiply(0.50) } else { INK_FAINT };
-        let body = mix(mix(INK_FAINT, ACCENT, if accent { 0.45 } else { 0.25 }), if accent { ACCENT } else { ACCENT }, if phase { breath * 0.52 } else { 0.0 });
-        let leaf = if accent { OK } else { mix(INK_FAINT, OK, 0.35) };
+        let body = if accent || dim {
+            SURFACE_RAISED
+        } else if phase {
+            mix(ACCENT, BACKGROUND, 0.52 - breath * 0.20)
+        } else {
+            mix(ACCENT, BACKGROUND, 0.76)
+        };
+        let edge = if accent || dim {
+            INK_FAINT
+        } else if phase {
+            mix(ACCENT, INK, 0.18)
+        } else {
+            mix(ACCENT, BACKGROUND, 0.35)
+        };
+        let leaf = if phase { INK_DIM } else { INK_FAINT };
+        let glint = if phase { 64 } else if dim { 22 } else { 44 };
         let pt = |x: f32, y: f32| Pos2::new(cx + x * 16.0 * squash[0], cy + y * 16.0 * squash[1]);
         // Diffusion rings: tiny and sub-accent, never a stomping progress bar.
         if phase {
@@ -392,13 +406,13 @@ fn clock_block(ui: &mut Ui, at: Pos2, width: f32, room: f32, snap: &Snap) {
             pt(-0.69, -0.50), pt(-0.31, -0.64), pt(0.00, -0.67), pt(0.33, -0.63),
             pt(0.68, -0.48), pt(0.89, -0.24), pt(0.97, 0.02), pt(0.87, 0.34),
             pt(0.58, 0.57), pt(0.29, 0.68), pt(0.00, 0.72), pt(-0.31, 0.69),
-        ], body, Stroke::new(1.0, if accent { OK.gamma_multiply(0.68) } else { body })));
-        // Tomato shoulders catch a tiny warm highlight. The bright white dot
-        // is an in-line glint, not a face; a face would compete with the clock.
+        ], body, Stroke::new(1.0, edge)));
+        // Tomato shoulders catch a tiny cool highlight from the app's ink, not
+        // a warm cartoon shine. The dot is an in-line glint, not a face.
         ui.painter().add(egui::Shape::convex_polygon(vec![
             pt(-0.55, -0.26), pt(-0.41, -0.43), pt(-0.23, -0.51), pt(-0.26, -0.37), pt(-0.39, -0.24),
-        ], Color32::from_rgba_unmultiplied(255, 232, 217, if accent { 76 } else if dim { 24 } else { 53 }), Stroke::NONE));
-        ui.painter().circle_filled(pt(-0.61, -0.13), 2.2, Color32::from_rgba_unmultiplied(255, 246, 238, if accent { 78 } else { 36 }));
+        ], Color32::from_rgba_unmultiplied(INK.r(), INK.g(), INK.b(), glint), Stroke::NONE));
+        ui.painter().circle_filled(pt(-0.61, -0.13), 2.2, Color32::from_rgba_unmultiplied(INK.r(), INK.g(), INK.b(), glint));
         // A five-point calyx, centered and overlapping the upper silhouette.
         let leaf_scale = if phase { 1.0 + breath * 0.065 } else { 1.0 };
         ui.painter().add(egui::Shape::convex_polygon(vec![
@@ -407,7 +421,6 @@ fn clock_block(ui: &mut Ui, at: Pos2, width: f32, room: f32, snap: &Snap) {
             pt(0.23 * leaf_scale, -0.48), pt(0.01, -0.54), pt(-0.16, -0.51),
         ], leaf, Stroke::NONE));
         ui.painter().line_segment([pt(0.00, -0.60), pt(0.13, -0.83)], Stroke::new(2.2, leaf));
-        let _ = (salt, rice);
         if t.is_running {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }

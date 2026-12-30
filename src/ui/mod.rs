@@ -283,12 +283,15 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     mix(a, b, t)
 }
 
-/// Interpolate two colours, alpha included, so hover states can fade instead of
-/// snapping on.
+/// Interpolate two colours in premultiplied space, alpha included, so hover
+/// states and translucent strokes fade instead of snapping on. egui's `Color32`
+/// stores premultiplied channels (`r()` is alpha-multiplied), so the result
+/// must be built with `from_rgba_premultiplied` — otherwise low-alpha colours
+/// like `LINE` get darkened twice and their hairlines disappear.
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
-    Color32::from_rgba_unmultiplied(
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_premultiplied(
         l(a.r(), b.r()),
         l(a.g(), b.g()),
         l(a.b(), b.b()),
@@ -296,27 +299,26 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// The centered 360 px column, with the same vertical rhythm as the original.
+/// The centered 360 px column. One rhythm table drives both the centring
+/// estimate and the `rect()` calls below, so the gaps stay even and the form
+/// never drifts off-centre when the Google button or an error appears.
 fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
     let width = 360.0f32.min(ui.available_width());
-    let total_h: f32 = 40.0
-        + 20.0
-        + 28.0
-        + 42.0
-        + 10.0
-        + 42.0
-        + 32.0
-        + 46.0
-        + 12.0
-        + 46.0
-        + if app.google_enabled { 10.0 + 42.0 } else { 0.0 }
-        + 14.0
-        + 19.0
-        + if error.is_some() { 12.0 + 28.0 } else { 0.0 }
-        + 36.0
-        + 46.0
-        + 26.0
-        + 40.0;
+    // (gap above, height) — every form row is 46 px tall with a 12 px rhythm.
+    const MARK: (f32, f32) = (40.0, 20.0);
+    const HEAD: (f32, f32) = (28.0, 42.0);
+    const SUB: (f32, f32) = (10.0, 42.0);
+    const EMAIL: (f32, f32) = (32.0, 46.0);
+    const FIELD: (f32, f32) = (12.0, 46.0);
+    const GOOGLE: (f32, f32) = (12.0, 46.0);
+    const SUBMIT: (f32, f32) = (12.0, 46.0);
+    const ERROR: (f32, f32) = (12.0, 28.0);
+    const FOOT: (f32, f32) = (26.0, 40.0);
+    let mut total_h = MARK.0 + MARK.1 + HEAD.0 + HEAD.1 + SUB.0 + SUB.1
+        + EMAIL.0 + EMAIL.1 + FIELD.0 + FIELD.1
+        + SUBMIT.0 + SUBMIT.1 + FOOT.0 + FOOT.1;
+    if app.google_enabled { total_h += GOOGLE.0 + GOOGLE.1; }
+    if error.is_some() { total_h += ERROR.0 + ERROR.1; }
 
     let avail = ui.available_height();
     let top = if total_h < avail {
@@ -334,7 +336,7 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
     };
 
     // Mark + wordmark.
-    let logo_rect = rect(40.0, 20.0);
+    let logo_rect = rect(MARK.0, MARK.1);
     ui.scope_builder(egui::UiBuilder::new().max_rect(logo_rect), |ui| {
         ui.horizontal(|ui| {
             if let Some(logo) = &app.logo {
@@ -356,7 +358,7 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
     });
 
     // Headline and sub-copy.
-    let head_rect = rect(28.0, 42.0);
+    let head_rect = rect(HEAD.0, HEAD.1);
     ui.painter().text(
         Pos2::new(head_rect.min.x, head_rect.min.y),
         Align2::LEFT_TOP,
@@ -364,7 +366,7 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         font(38.0, fonts::DISPLAY),
         INK,
     );
-    let sub_rect = rect(10.0, 42.0);
+    let sub_rect = rect(SUB.0, SUB.1);
     let sub_job = LayoutJob::simple(
         "Your timer and subjects stay in sync with the phone app. \
          Time studied here is written to the same account."
@@ -377,7 +379,7 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
     ui.painter().galley(sub_rect.min, galley, INK_DIM);
 
     // E-mail.
-    let email_rect = rect(32.0, 46.0);
+    let email_rect = rect(EMAIL.0, EMAIL.1);
     let mut submit = false;
     let email_resp = put_field(
         ui,
@@ -393,7 +395,7 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
     }
 
     // Password, with the reveal eye on the right edge.
-    let pw_rect = rect(12.0, 46.0);
+    let pw_rect = rect(FIELD.0, FIELD.1);
     let pw_resp = put_field(
         ui,
         pw_rect,
@@ -433,7 +435,7 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
     // OAuth uses the regular browser. The Google mark is painted locally (no
     // CDN asset), with identical hierarchy to the sign-in button above it.
     if app.google_enabled {
-        let oauth = rect(10.0, 42.0);
+        let oauth = rect(GOOGLE.0, GOOGLE.1);
         let g = ui.interact(oauth, sid("mpt.login.google"), Sense::click());
         let gh = ui.ctx().animate_bool_with_time(sid("mpt.login.google.hover"), g.hovered() && !busy, 0.12);
         let down = g.is_pointer_button_down_on() && !busy;
@@ -443,17 +445,25 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         let ink = if busy { INK_FAINT } else { mix(INK_DIM, INK, gh) };
         let copy = "Continue with Google";
         let galley = ui.painter().layout_no_wrap(copy.into(), font(13.0, fonts::UI), ink);
-        let mark_x = oauth.center().x - galley.size().x * 0.5 - 12.0;
+        // Centre the whole icon + text lockup, not just the text, so the G mark
+        // and the label sit balanced inside the button.
+        let mark_radius = 6.1_f32;
+        let mark_w = 12.5_f32;
+        let gap = 6.0_f32;
+        let lockup_w = mark_w + gap + galley.size().x;
+        // Small nudge for the glyphs' side bearings so the visible ink, not
+        // just the layout boxes, is centred in the button.
+        let left = oauth.center().x - lockup_w * 0.5 + 3.5;
         // Three concentric arcs in a restrained grayscale lockup. Same stroke
         // weight as the title-bar icons; an aria-like label is the button text.
-        let mc = Pos2::new(mark_x - 2.0, oauth.center().y);
-        let arc = |start:f32, end:f32| -> Vec<Pos2> { (0..=14).map(|i| { let a = start + (end - start) * i as f32 / 14.0; mc + Vec2::new(a.cos(), a.sin()) * 6.1 }).collect() };
+        let mc = Pos2::new(left + mark_radius, oauth.center().y);
+        let arc = |start:f32, end:f32| -> Vec<Pos2> { (0..=14).map(|i| { let a = start + (end - start) * i as f32 / 14.0; mc + Vec2::new(a.cos(), a.sin()) * mark_radius }).collect() };
         let stroke = Stroke::new(1.55, ink);
         ui.painter().add(egui::Shape::line(arc(-2.92, -0.20), stroke));
         ui.painter().add(egui::Shape::line(arc(-0.65, 1.28), stroke));
         ui.painter().add(egui::Shape::line(arc(1.62, 2.50), stroke));
-        ui.painter().line_segment([mc + Vec2::new(0.0, 0.0), mc + Vec2::new(6.4, 0.0)], Stroke::new(1.55, ink));
-        ui.painter().galley(Pos2::new(mark_x + 11.0, oauth.center().y - galley.size().y * 0.5), galley, ink);
+        ui.painter().line_segment([mc, mc + Vec2::new(6.4, 0.0)], stroke);
+        ui.painter().galley(Pos2::new(left + mark_w + gap, oauth.center().y - galley.size().y * 0.5), galley, ink);
         if g.hovered() && !busy { g.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
         if g.clicked() && !busy {
             app.local_error = None;
@@ -461,22 +471,8 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         }
     }
 
-    // Error line: accent dot + copy. Errors live beneath the actions so a change
-    // in message length never shifts the user's email/password fields.
-    if let Some(err) = error {
-        let err_rect = rect(12.0, 28.0);
-        let dot_rect = Rect::from_min_size(
-            Pos2::new(err_rect.min.x + 5.0, err_rect.min.y + 6.0),
-            Vec2::splat(4.0),
-        );
-        ui.painter().circle_filled(dot_rect.center(), 2.0, ACCENT);
-        let galley = ui.painter().layout(err.to_string(), font(12.0, fonts::UI), ACCENT, err_rect.width() - 17.0);
-        ui.painter().with_clip_rect(Rect::from_min_size(err_rect.min, Vec2::new(err_rect.width(), 24.0)))
-            .galley(Pos2::new(err_rect.min.x + 17.0, err_rect.min.y + 1.0), galley, ACCENT);
-    }
-
     // Primary action.
-    let btn_rect = rect(36.0, 46.0);
+    let btn_rect = rect(SUBMIT.0, SUBMIT.1);
     let btn_resp = ui.interact(btn_rect, sid("mpt.login.submit"), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(
         sid("mpt.login.submit.hover"),
@@ -507,37 +503,22 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         submit = true;
     }
 
-    // Ghost Google button, only when a client id is configured.
-    if app.google_enabled {
-        let g_rect = rect(10.0, 46.0);
-        let g_resp = ui.interact(g_rect, sid("mpt.login.google"), Sense::click());
-        let g_hover = ui.ctx().animate_bool_with_time(
-            sid("mpt.login.google.hover"),
-            g_resp.hovered() && !busy,
-            0.12,
+    // Error line: accent dot + copy. Errors live beneath the actions so a change
+    // in message length never shifts the user's email/password fields.
+    if let Some(err) = error {
+        let err_rect = rect(ERROR.0, ERROR.1);
+        let dot_rect = Rect::from_min_size(
+            Pos2::new(err_rect.min.x + 5.0, err_rect.min.y + 6.0),
+            Vec2::splat(4.0),
         );
-        ui.painter().rect_filled(
-            g_rect,
-            3.0,
-            mix(Color32::TRANSPARENT, SURFACE_RAISED, g_hover),
-        );
-        g_resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
-        ui.painter()
-            .rect_stroke(g_rect, 3.0, Stroke::new(1.0, LINE_STRONG), StrokeKind::Inside);
-        ui.painter().text(
-            g_rect.center(),
-            Align2::CENTER_CENTER,
-            "Continue with Google",
-            font(13.0, fonts::UI),
-            INK,
-        );
-        if g_resp.clicked() && !busy {
-            let _ = app.auth_tx.send(AuthCmd::SignInGoogle);
-        }
+        ui.painter().circle_filled(dot_rect.center(), 2.0, ACCENT);
+        let galley = ui.painter().layout(err.to_string(), font(12.0, fonts::UI), ACCENT, err_rect.width() - 17.0);
+        ui.painter().with_clip_rect(Rect::from_min_size(err_rect.min, Vec2::new(err_rect.width(), 24.0)))
+            .galley(Pos2::new(err_rect.min.x + 17.0, err_rect.min.y + 1.0), galley, ACCENT);
     }
 
     // Footer note.
-    let foot_rect = rect(26.0, 40.0);
+    let foot_rect = rect(FOOT.0, FOOT.1);
     let foot_job = LayoutJob::simple(
         "This is an unofficial desktop client. Use the same account \
          you already have on Yeolpumta."

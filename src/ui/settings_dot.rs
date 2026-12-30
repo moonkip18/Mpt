@@ -5,7 +5,7 @@
 //! timer, focus chimes, and the proxy. Study-day options stay one click away.
 
 use eframe::egui::{
-    self, Align2, Color32, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, Window,
+    self, Align2, Color32, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::alarm;
@@ -201,8 +201,11 @@ fn number_field(ui: &mut Ui, rect: Rect, value: &mut String, hint: &str, id: Id,
         .id(id).hint_text(hint)
         .font(egui::FontSelection::FontId(font(12.0, fonts::MONO)))
         .text_color(if valid { INK } else { ACCENT })
+        .desired_width(rect.width())
         .align(egui::Align2::CENTER_CENTER)
-        .frame(egui::Frame::NONE));
+        // `margin()` is ignored when a custom frame is supplied, so the
+        // padding lives on the frame itself.
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 4))));
     let line = if !valid { ACCENT_SOFT } else if resp.has_focus() { INK_FAINT } else { LINE_STRONG };
     ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, line), StrokeKind::Inside);
     resp.changed()
@@ -233,18 +236,25 @@ fn slider(ui: &mut Ui, track: Rect, id: Id, value: f32, enabled: bool) -> f32 {
 }
 
 fn smooth_switch(ui: &mut Ui, rect: Rect, id: Id, on: bool, enabled: bool) -> bool {
+    // The whole row is the hit target, but the painted track is a compact
+    // 34 px pill at the right edge — never a full-width bar behind the label.
     let hit = Rect::from_min_size(Pos2::new(rect.min.x, rect.center().y - 12.0), Vec2::new(rect.width(), 24.0));
     let resp = ui.interact(hit, id, Sense::click());
     let hover = ui.ctx().animate_bool_with_time(id.with("hover"), resp.hovered() && enabled, 0.12);
     let anim = ui.ctx().animate_bool_with_time(id.with("on"), on, 0.14);
-    let old = mix(LINE_STRONG, ACCENT_SOFT, anim);
+    let track = Rect::from_min_size(
+        Pos2::new(rect.max.x - 34.0, rect.center().y - 9.0),
+        Vec2::new(34.0, 18.0),
+    );
+    let off = mix(LINE_STRONG, LINE, hover * 0.5);
+    let on_col = mix(ACCENT_SOFT, ACCENT, 0.25 + hover * 0.25);
     let dim = if enabled { 1.0 } else { 0.45 };
-    ui.painter().rect_filled(hit, 10.0, mix(old, mix(old, LINE_STRONG, 0.45), hover).gamma_multiply(dim));
+    ui.painter().rect_filled(track, 9.0, mix(off, on_col, anim).gamma_multiply(dim));
     let r = 6.0;
-    let kx = rect.max.x - 32.0 + 2.0 + r + anim * (32.0 - 4.0 - 2.0 * r);
-    ui.painter().circle_filled(Pos2::new(kx, rect.center().y), r, mix(INK_DIM, INK, hover.max(anim)).gamma_multiply(dim));
+    let kx = track.min.x + 3.0 + r + anim * (track.width() - 6.0 - 2.0 * r);
+    ui.painter().circle_filled(Pos2::new(kx, track.center().y), r, mix(INK_DIM, INK, hover.max(anim)).gamma_multiply(dim));
     if enabled && resp.hovered() { resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
-    enabled && resp.clicked() ^ on
+    if enabled && resp.clicked() { !on } else { on }
 }
 
 /// Fine, recognisable paper-plane outline drawn with strokes. A tiny sweep arc
@@ -283,6 +293,15 @@ fn sparkle(ui: &Ui, center: Pos2, radius: f32, color: Color32, fill: bool) {
 }
 
 fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
+    // Every position in the sheet is relative to its own top-left. The sheet
+    // is an anchored overlay, so screen (0, 0) is the window corner, not the
+    // sheet corner; mixing absolute and cursor coordinates clipped the header
+    // and scattered controls outside the panel.
+    let origin = ui.cursor().min;
+    let (x0, y0) = (origin.x, origin.y);
+    // All vertical rhythm is explicit `add_space`, so widget auto-spacing must
+    // not slip extra pixels between rows and throw the alignment off.
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
     let mut apply_mode: Option<TimerMode> = None;
     let mut changed_mode = app.settings_draft.timer_mode;
     let mode_locked = false;
@@ -291,16 +310,15 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     let mut changed_proxy = app.settings_draft.proxy_enabled;
     let mut ping = false;
     let mut new_hour_wanted: Option<i64> = None;
-    let tz_initial = app.settings.timezone.clone();
     let mut snow_density_wanted: Option<i64> = None;
     let mut snow_opacity_wanted: Option<i64> = None;
     let mut google_toggle_wanted: Option<bool> = None;
     let mut sound_changed = false;
 
-    ui.painter().text(Pos2::new(0.0, 4.0), Align2::LEFT_TOP, "Settings", font(21.0, fonts::DISPLAY), INK);
+    ui.painter().text(Pos2::new(x0, y0 + 4.0), Align2::LEFT_TOP, "Settings", font(21.0, fonts::DISPLAY), INK);
 
     // Header close target at the same top-right baseline as the title.
-    let close = Rect::from_min_size(Pos2::new(RIGHT - 16.0, 2.0), Vec2::splat(22.0));
+    let close = Rect::from_min_size(Pos2::new(x0 + RIGHT - 16.0, y0 + 6.0), Vec2::splat(22.0));
     let close_resp = ui.interact(close, sid("mpt.settings.close"), Sense::click());
     let hov = ui.ctx().animate_bool_with_time(sid("mpt.settings.close.hover"), close_resp.hovered(), 0.12);
     if hov > 0.002 { ui.painter().rect_filled(close, 2.0, mix(Color32::TRANSPARENT, SURFACE, hov)); }
@@ -308,9 +326,10 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     if close_resp.hovered() { close_resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
     if close_resp.clicked() { *close_clicked = true; }
 
-    ui.add_space(24.0);
+    ui.add_space(34.0);
     if let Some(error) = &app.settings_draft.error {
-        ui.painter().text(Pos2::new(0.0, 27.0), Align2::LEFT_TOP, error, font(10.0, fonts::UI), ACCENT);
+        ui.painter().text(Pos2::new(x0, ui.cursor().top()), Align2::LEFT_TOP, error, font(10.0, fonts::UI), ACCENT);
+        ui.add_space(15.0);
     }
     paint_rule(ui);
     ui.add_space(12.0);
@@ -359,8 +378,11 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     });
     ui.add_space(5.0);
 
-    let sound_on = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).alarm_sound_enabled;
-    let note_on = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).alarm_notification_enabled;
+    // Snapshot before any control mutates live settings, so the save check
+    // below sees every edit made in this frame and persists it.
+    let wiring = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let sound_on = wiring.alarm_sound_enabled;
+    let note_on = wiring.alarm_notification_enabled;
     let (cues, _) = ui.allocate_exact_size(Vec2::new(SHEET_W, 28.0), Sense::hover());
     let left_cue = Rect::from_min_size(Pos2::new(cues.min.x, cues.min.y + 2.0), Vec2::new(97.0, 24.0));
     let right_cue = Rect::from_min_size(Pos2::new(cues.min.x + 107.0, cues.min.y + 2.0), Vec2::new(108.0, 24.0));
@@ -374,8 +396,8 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
         app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).alarm_notification_enabled = next_note;
     }
 
-    let wiring = app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let palette_on = wiring.alarm_sound_enabled;
+    // The chime controls follow the sound toggle in the same frame.
+    let palette_on = next_sound;
     ui.add_space(4.0);
     let sounds_w = 163.0;
     let (picker, picker_resp) = ui.allocate_exact_size(Vec2::new(sounds_w, 27.0), Sense::click());
@@ -387,17 +409,22 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     if palette_on && picker_resp.hovered() { picker_resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
     if palette_on && picker_resp.clicked() { app.alarm_palette_open = !app.alarm_palette_open; }
     let mut pick = wiring.alarm_sound;
+    let mut picker_menu: Option<Rect> = None;
     if app.alarm_palette_open && palette_on {
-        if let Some(index) = alarm_picker(ui, picker, pick, sounds_w) {
+        let (index, menu) = alarm_picker(ui, picker, pick, sounds_w);
+        picker_menu = Some(menu);
+        if let Some(index) = index {
             if index < AlarmSound::ALL.len() { pick = AlarmSound::ALL[index]; }
             app.alarm_palette_open = false;
+            picker_menu = None;
         }
     }
+    app.alarm_palette_rect = picker_menu;
     if pick != wiring.alarm_sound {
         app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).alarm_sound = pick;
         sound_changed = palette_on;
     }
-    let preview = Rect::from_min_size(Pos2::new(RIGHT - 76.0, ui.cursor().top() - 29.0), Vec2::new(76.0, 26.0));
+    let preview = Rect::from_min_size(Pos2::new(x0 + RIGHT - 76.0, ui.cursor().top() - 27.0), Vec2::new(76.0, 27.0));
     let preview_resp = ui.interact(preview, sid("mpt.settings.preview"), Sense::click());
     let p_hover = ui.ctx().animate_bool_with_time(sid("mpt.settings.preview.hover"), preview_resp.hovered(), 0.12);
     let preview_color = if palette_on { mix(INK_DIM, INK, p_hover) } else { INK_FAINT };
@@ -433,35 +460,38 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     ui.painter().text(ui.cursor().min + Vec2::new(0.0, 1.0), Align2::LEFT_TOP, "CONNECTION", font(9.5, fonts::UI_STRONG), INK_FAINT);
     ui.add_space(LABEL_H + 2.0);
     let row = ui.cursor().top();
-    row_label(ui, Rect::from_min_size(Pos2::new(0.0, row), Vec2::new(150.0, 24.0)), "YPT proxy · SOCKS5", true);
-    let proxy_toggle = Rect::from_min_size(Pos2::new(0.0, row), Vec2::new(SHEET_W, 24.0));
+    row_label(ui, Rect::from_min_size(Pos2::new(x0, row), Vec2::new(150.0, 24.0)), "YPT proxy · SOCKS5", true);
+    let proxy_toggle = Rect::from_min_size(Pos2::new(x0, row), Vec2::new(SHEET_W, 24.0));
     changed_proxy = smooth_switch(ui, proxy_toggle, sid("mpt.settings.proxy"), changed_proxy, true);
     let addr_on = changed_proxy;
-    ui.add_space(SMALL_ROW + 2.0);
-    let host = Rect::from_min_size(Pos2::new(0.0, ui.cursor().top()), Vec2::new(177.0, 29.0));
-    let port = Rect::from_min_size(Pos2::new(host.max.x + 10.0, host.min.y), Vec2::new(RIGHT - host.max.x - 10.0, 29.0));
+    // Row height, then room for the Host/Port captions above their fields.
+    ui.add_space(24.0 + 14.0);
+    let host = Rect::from_min_size(Pos2::new(x0, ui.cursor().top()), Vec2::new(177.0, 29.0));
+    let port = Rect::from_min_size(Pos2::new(host.max.x + 10.0, host.min.y), Vec2::new(x0 + RIGHT - host.max.x - 10.0, 29.0));
     let valid_port = changed_port.trim().parse::<u16>().ok().is_some_and(|p| p > 0);
     let valid_host = !changed_host.trim().is_empty() && !changed_host.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '@' | ':' | '[' | ']' | '?' | '#') || c.is_control());
-    let host_edit = ui.put(host, egui::TextEdit::singleline(&mut changed_host).hint_text("127.0.0.1").font(egui::FontSelection::FontId(font(11.0, fonts::MONO))).text_color(if addr_on { INK } else { INK_FAINT }).frame(egui::Frame::NONE));
+    // Paint the field grounds before the text edits so the text is not
+    // covered by a later background rect.
     ui.painter().rect_filled(host, 2.0, BACKGROUND);
-    ui.painter().rect_stroke(host, 2.0, Stroke::new(1.0, if addr_on && !valid_host { ACCENT_SOFT } else if host_edit.has_focus() { INK_FAINT } else { LINE }), StrokeKind::Inside);
-    ui.painter().text(Pos2::new(host.min.x + 11.0, host.min.y - 12.0), Align2::LEFT_TOP, "Host", font(9.5, fonts::UI), INK_FAINT);
-    let port_edit = ui.put(port, egui::TextEdit::singleline(&mut changed_port).hint_text("10808").font(egui::FontSelection::FontId(font(11.0, fonts::MONO))).text_color(if addr_on { INK } else { INK_FAINT }).frame(egui::Frame::NONE));
     ui.painter().rect_filled(port, 2.0, BACKGROUND);
+    let host_edit = ui.put(host, egui::TextEdit::singleline(&mut changed_host).hint_text("127.0.0.1").font(egui::FontSelection::FontId(font(11.0, fonts::MONO))).text_color(if addr_on { INK } else { INK_FAINT }).align(Align2::LEFT_CENTER).desired_width(host.width()).frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6))));
+    ui.painter().rect_stroke(host, 2.0, Stroke::new(1.0, if addr_on && !valid_host { ACCENT_SOFT } else if host_edit.has_focus() { INK_FAINT } else { LINE }), StrokeKind::Inside);
+    ui.painter().text(Pos2::new(host.min.x + 8.0, host.min.y - 13.0), Align2::LEFT_TOP, "Host", font(9.5, fonts::UI), INK_FAINT);
+    let port_edit = ui.put(port, egui::TextEdit::singleline(&mut changed_port).hint_text("10808").font(egui::FontSelection::FontId(font(11.0, fonts::MONO))).text_color(if addr_on { INK } else { INK_FAINT }).align(Align2::LEFT_CENTER).desired_width(port.width()).frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6))));
     ui.painter().rect_stroke(port, 2.0, Stroke::new(1.0, if addr_on && !valid_port { ACCENT_SOFT } else if port_edit.has_focus() { INK_FAINT } else { LINE }), StrokeKind::Inside);
-    ui.painter().text(Pos2::new(port.min.x + 3.0, port.min.y - 12.0), Align2::LEFT_TOP, "Port", font(9.5, fonts::UI), INK_FAINT);
+    ui.painter().text(Pos2::new(port.min.x + 8.0, port.min.y - 13.0), Align2::LEFT_TOP, "Port", font(9.5, fonts::UI), INK_FAINT);
     ui.add_space(12.0);
 
     let hint = if changed_proxy { "Only MPT. Windows and other apps stay as they are." } else { "Windows and direct connections stay unchanged." };
-    ui.painter().text(Pos2::new(0.0, ui.cursor().top() + 2.0), Align2::LEFT_TOP, hint, font(10.2, fonts::UI), INK_FAINT);
-    ui.add_space(LABEL_H);
+    ui.painter().text(Pos2::new(x0, ui.cursor().top() + 2.0), Align2::LEFT_TOP, hint, font(10.2, fonts::UI), INK_FAINT);
+    ui.add_space(18.0);
 
     // Quiet action line under the fields: current probe status left, action right.
     let action_row = ui.cursor().top();
     let status = app.proxy_test.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let testing = status.is_testing();
     let test_enabled = !testing && (!changed_proxy || (valid_host && valid_port));
-    let test_rect = Rect::from_min_size(Pos2::new(RIGHT - 120.0, action_row), Vec2::new(120.0, 20.0));
+    let test_rect = Rect::from_min_size(Pos2::new(x0 + RIGHT - 120.0, action_row), Vec2::new(120.0, 20.0));
     let button = ui.interact(test_rect, sid("mpt.settings.connection.controls"), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(sid("mpt.settings.connection.hover"), button.hovered() && test_enabled, 0.12);
     if button.clicked() && test_enabled { ping = true; }
@@ -480,23 +510,23 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
         let color = if result.ok { OK } else { ACCENT };
         let msg = result.message.clone();
         let compact = truncate_label(if !changed_proxy && msg.contains("Connected") { "Connected" } else { &msg }, 159.0, 10.5);
-        ui.painter().text(Pos2::new(0.0, test_rect.min.y + 7.0), Align2::LEFT_CENTER, compact, font(10.5, fonts::MONO), color);
+        ui.painter().text(Pos2::new(x0, test_rect.min.y + 7.0), Align2::LEFT_CENTER, compact, font(10.5, fonts::MONO), color);
         if result.message.contains("SOCKS5") || result.message.contains("connection") || result.message.contains("Timed out") {
-            ui.painter().text(Pos2::new(0.0, test_rect.max.y + 12.0), Align2::LEFT_CENTER, if changed_proxy { "Check that your client's SOCKS port matches." } else { "Turn the proxy on to test a SOCKS route." }, font(9.5, fonts::UI), INK_FAINT);
+            ui.painter().text(Pos2::new(x0, test_rect.max.y + 12.0), Align2::LEFT_CENTER, if changed_proxy { "Check that your client's SOCKS port matches." } else { "Turn the proxy on to test a SOCKS route." }, font(9.5, fonts::UI), INK_FAINT);
         }
     } else if !testing {
-        ui.painter().text(Pos2::new(0.0, test_rect.center().y), Align2::LEFT_CENTER, "Not checked", font(10.0, fonts::MONO), INK_FAINT);
+        ui.painter().text(Pos2::new(x0, test_rect.center().y), Align2::LEFT_CENTER, "Not checked", font(10.0, fonts::MONO), INK_FAINT);
     }
-    ui.add_space(26.0);
+    ui.add_space(24.0);
     if ping {
         // Route from the draft exactly as shown, not from the last saved route.
-        let route = if changed_proxy && valid_host && valid_port { app.settings_draft.preview_route() } else if changed_proxy { None } else { None };
+        let route = if changed_proxy && valid_host && valid_port { app.settings_draft.preview_route() } else { None };
         if !changed_proxy || route.is_some() {
             start_provider_probe(app, ui.ctx(), changed_proxy, route);
         }
     }
 
-    ui.add_space(29.0);
+    ui.add_space(28.0);
     paint_rule(ui);
     ui.add_space(5.0);
 
@@ -506,8 +536,8 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
     let advanced = app.settings_draft.advanced;
     let (adv_rect, adv_resp) = ui.allocate_exact_size(Vec2::new(SHEET_W, 24.0), Sense::click());
     let adv_hover = ui.ctx().animate_bool_with_time(sid("mpt.settings.advanced.hover"), adv_resp.hovered(), 0.12);
-    ui.painter().text(Pos2::new(0.0, adv_rect.center().y), Align2::LEFT_CENTER, if advanced { "Hide advanced" } else { "Advanced" }, font(11.0, fonts::UI), mix(INK_FAINT, INK_DIM, adv_hover));
-    ui.painter().text(Pos2::new(RIGHT, adv_rect.center().y), Align2::RIGHT_CENTER, if advanced { "−" } else { "+" }, font(12.0, fonts::UI), mix(INK_FAINT, INK, adv_hover));
+    ui.painter().text(Pos2::new(x0, adv_rect.center().y), Align2::LEFT_CENTER, if advanced { "Hide advanced" } else { "Advanced" }, font(11.0, fonts::UI), mix(INK_FAINT, INK_DIM, adv_hover));
+    ui.painter().text(Pos2::new(x0 + RIGHT, adv_rect.center().y), Align2::RIGHT_CENTER, if advanced { "−" } else { "+" }, font(12.0, fonts::UI), mix(INK_FAINT, INK, adv_hover));
     if adv_resp.hovered() { adv_resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand); }
     if adv_resp.clicked() { app.settings_draft.advanced = !advanced; }
 
@@ -518,12 +548,13 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
         ui.painter().text(ui.cursor().min, Align2::LEFT_TOP, "STUDY DAY", font(9.5, fonts::UI_STRONG), INK_FAINT);
         ui.add_space(LABEL_H);
         let row_y = ui.cursor().top();
-        row_label(ui, Rect::from_min_size(Pos2::new(0.0, row_y), Vec2::new(SHEET_W, 24.0)), "Day resets at", true);
+        row_label(ui, Rect::from_min_size(Pos2::new(x0, row_y), Vec2::new(SHEET_W, 24.0)), "Day resets at", true);
         let hour = app.settings.day_reset_hour;
-        let stepper = Rect::from_min_size(Pos2::new(RIGHT - 93.0, row_y + 2.0), Vec2::new(93.0, 20.0));
+        let stepper = Rect::from_min_size(Pos2::new(x0 + RIGHT - 93.0, row_y + 2.0), Vec2::new(93.0, 20.0));
         // Re-implemented compactly so the stepper shares the same right margin.
-        let minus = Rect::from_min_size(stepper.min, Vec2::new(21.0, 20.0));
-        let plus = Rect::from_min_size(Pos2::new(stepper.max.x - 21.0, stepper.min.y), Vec2::new(21.0, 20.0));
+        // Slightly padded hit targets so the tiny glyphs are easy to click.
+        let minus = Rect::from_min_max(Pos2::new(stepper.min.x - 2.0, stepper.min.y - 2.0), Pos2::new(stepper.min.x + 23.0, stepper.min.y + 22.0));
+        let plus = Rect::from_min_max(Pos2::new(stepper.max.x - 23.0, stepper.min.y - 2.0), Pos2::new(stepper.max.x + 2.0, stepper.min.y + 22.0));
         let m = ui.interact(minus, sid("mpt.settings.dayreset.dec"), Sense::click());
         let p = ui.interact(plus, sid("mpt.settings.dayreset.inc"), Sense::click());
         ui.painter().text(minus.center(), Align2::CENTER_CENTER, "−", font(13.0, fonts::UI), if m.hovered() { INK } else { INK_FAINT });
@@ -534,16 +565,25 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
         let new_hour = if m.clicked() { (hour - 1).rem_euclid(24) } else if p.clicked() { (hour + 1).rem_euclid(24) } else { hour };
         if new_hour != hour { new_hour_wanted = Some(new_hour); }
         ui.add_space(26.0);
-        row_label(ui, Rect::from_min_size(Pos2::new(0.0, ui.cursor().top()), Vec2::new(100.0, 24.0)), "Timezone", true);
-        let tz_rect = Rect::from_min_size(Pos2::new(RIGHT - 130.0, ui.cursor().top() + 2.0), Vec2::new(130.0, 22.0));
-        let field = ui.put(tz_rect, egui::TextEdit::singleline(&mut app.settings.timezone).font(egui::FontSelection::FontId(font(11.0, fonts::MONO))).text_color(INK).frame(egui::Frame::NONE));
+        row_label(ui, Rect::from_min_size(Pos2::new(x0, ui.cursor().top()), Vec2::new(100.0, 24.0)), "Timezone", true);
+        let tz_rect = Rect::from_min_size(Pos2::new(x0 + RIGHT - 130.0, ui.cursor().top() + 2.0), Vec2::new(130.0, 22.0));
+        ui.painter().rect_filled(tz_rect, 2.0, BACKGROUND);
+        let field = ui.put(tz_rect, egui::TextEdit::singleline(&mut app.settings.timezone).font(egui::FontSelection::FontId(font(11.0, fonts::MONO))).text_color(INK).align(Align2::LEFT_CENTER).desired_width(tz_rect.width()).frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 5))));
         ui.painter().rect_stroke(tz_rect, 2.0, Stroke::new(1.0, if field.has_focus() { LINE_STRONG } else { LINE }), StrokeKind::Inside);
         if field.lost_focus() {
+            // The field edits `app.settings.timezone` live, so compare against
+            // the persisted value instead of the in-memory one.
             let trimmed = app.settings.timezone.trim().to_string();
-            if trimmed.is_empty() { app.settings.timezone = crate::constants::DEFAULT_TIMEZONE.into(); }
-            else if trimmed != tz_initial {
-                app.settings.timezone = trimmed.clone();
-                SettingsState::save_timezone(&mut app.store.lock().unwrap_or_else(|e| e.into_inner()), &trimmed);
+            let next = if trimmed.is_empty() {
+                crate::constants::DEFAULT_TIMEZONE.to_string()
+            } else {
+                trimmed
+            };
+            app.settings.timezone = next.clone();
+            let mut store = app.store.lock().unwrap_or_else(|e| e.into_inner());
+            if SettingsState::saved_timezone(&store).as_deref() != Some(next.as_str()) {
+                SettingsState::save_timezone(&mut store, &next);
+                drop(store);
                 sync_timer_settings(app);
             }
         }
@@ -552,24 +592,24 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
         ui.add_space(LABEL_H + 3.0);
         let snow_on = app.settings.snow_enabled;
         let snow_y = ui.cursor().top();
-        row_label(ui, Rect::from_min_size(Pos2::new(0.0, snow_y), Vec2::new(120.0, 24.0)), "Snowfall", snow_on);
-        let snow_toggle = smooth_switch(ui, Rect::from_min_size(Pos2::new(0.0, snow_y), Vec2::new(SHEET_W, 24.0)), sid("mpt.settings.snow"), snow_on, true);
+        row_label(ui, Rect::from_min_size(Pos2::new(x0, snow_y), Vec2::new(120.0, 24.0)), "Snowfall", snow_on);
+        let snow_toggle = smooth_switch(ui, Rect::from_min_size(Pos2::new(x0, snow_y), Vec2::new(SHEET_W, 24.0)), sid("mpt.settings.snow"), snow_on, true);
         if snow_toggle != snow_on {
             app.settings.snow_enabled = snow_toggle;
             crate::holiday::set_enabled(snow_toggle);
             SettingsState::save_snow_enabled(&mut app.store.lock().unwrap_or_else(|e| e.into_inner()), snow_toggle);
         }
-        ui.add_space(24.0);
+        ui.add_space(28.0);
         let snow_on = app.settings.snow_enabled;
         for (label, key, current, value, range) in [
             ("Density", sid("mpt.settings.density"), app.settings.snow_intensity, app.settings.snow_intensity as f32 / 100.0, 0u8),
             ("Opacity", sid("mpt.settings.opacity"), app.settings.snow_opacity, app.settings.snow_opacity as f32 / 100.0, 1u8),
         ] {
             let y = ui.cursor().top();
-            row_label(ui, Rect::from_min_size(Pos2::new(0.0, y), Vec2::new(108.0, 20.0)), label, snow_on);
-            let track = Rect::from_min_max(Pos2::new(113.0, y + 10.0), Pos2::new(RIGHT - 37.0, y + 11.0));
+            row_label(ui, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(108.0, 20.0)), label, snow_on);
+            let track = Rect::from_min_max(Pos2::new(x0 + 113.0, y + 10.0), Pos2::new(x0 + RIGHT - 37.0, y + 11.0));
             let mapped = slider(ui, track, key, value, snow_on);
-            ui.painter().text(Pos2::new(RIGHT, y + 10.0), Align2::RIGHT_CENTER, format!("{current}%"), font(10.0, fonts::MONO), if snow_on { INK_DIM } else { INK_FAINT });
+            ui.painter().text(Pos2::new(x0 + RIGHT, y + 10.0), Align2::RIGHT_CENTER, format!("{current}%"), font(10.0, fonts::MONO), if snow_on { INK_DIM } else { INK_FAINT });
             if snow_on && (mapped - value).abs() > 0.001 {
                 let new = (mapped * 100.0).round() as i64;
                 if range == 0 { snow_density_wanted = Some(new); } else { snow_opacity_wanted = Some(new); }
@@ -579,9 +619,9 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
         let google = app.settings.google_via_proxy;
         let google_y = ui.cursor().top();
         let google_on = changed_proxy && google;
-        row_label(ui, Rect::from_min_size(Pos2::new(0.0, google_y), Vec2::new(200.0, 19.0)), "Google sign-in via SOCKS5", changed_proxy);
-        ui.painter().text(Pos2::new(0.0, google_y + 18.0), Align2::LEFT_TOP, "Token exchange only; your browser stays direct.", font(9.5, fonts::UI), INK_FAINT);
-        let google_toggle = smooth_switch(ui, Rect::from_min_size(Pos2::new(0.0, google_y + 6.0), Vec2::new(SHEET_W, 24.0)), sid("mpt.settings.googleproxy"), google_on, changed_proxy);
+        row_label(ui, Rect::from_min_size(Pos2::new(x0, google_y), Vec2::new(200.0, 19.0)), "Google sign-in via SOCKS5", changed_proxy);
+        ui.painter().text(Pos2::new(x0, google_y + 18.0), Align2::LEFT_TOP, "Token exchange only; your browser stays direct.", font(9.5, fonts::UI), INK_FAINT);
+        let google_toggle = smooth_switch(ui, Rect::from_min_size(Pos2::new(x0, google_y + 6.0), Vec2::new(SHEET_W, 24.0)), sid("mpt.settings.googleproxy"), google_on, changed_proxy);
         if changed_proxy && google_toggle != google {
             google_toggle_wanted = Some(google_toggle);
         }
@@ -641,7 +681,8 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
             app.settings.save(&mut app.store.lock().unwrap_or_else(|e| e.into_inner()));
             app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&app.settings);
             // The timer only owns the immutable targets of the block it is
-            // running; the new defaults will be latched by the next Start.
+            // running; idle targets follow the new defaults immediately.
+            app.send_timer(TimerCmd::ApplyTimerSettings(app.settings.clone()));
         }
     }
     let ctx = ui.ctx();
@@ -668,12 +709,7 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
         app.settings.google_via_proxy = google;
         app.settings.save_google_via_proxy(&mut app.store.lock().unwrap_or_else(|e| e.into_inner()));
     }
-    let _ = active;
-    if let Some(error) = &app.settings_draft.error {
-        ui.ctx().request_repaint();
-        let _ = error;
-    }
-    let _ = (new_hour_wanted, snow_density_wanted, snow_opacity_wanted, google_toggle_wanted);
+    let _ = (active, new_hour_wanted, snow_density_wanted, snow_opacity_wanted, google_toggle_wanted);
 }
 
 fn truncate_label(text: &str, max: f32, size: f32) -> String {
@@ -686,7 +722,7 @@ fn truncate_label(text: &str, max: f32, size: f32) -> String {
 }
 /// The selection popover lives inside the sheet (not a sibling OS window), so
 /// the picker flows with scroll and click-outside dismissal stays predictable.
-fn alarm_picker(ui: &Ui, rect: Rect, current: AlarmSound, width: f32) -> Option<usize> {
+fn alarm_picker(ui: &Ui, rect: Rect, current: AlarmSound, width: f32) -> (Option<usize>, Rect) {
     let id = sid("mpt.settings.palette");
     let _ = id;
     let height = 113.0;
@@ -729,8 +765,8 @@ fn alarm_picker(ui: &Ui, rect: Rect, current: AlarmSound, width: f32) -> Option<
     let menu = response.response.rect;
     let outside = ui.input(|i| i.pointer.any_click()).then(|| ui.input(|i| i.pointer.interact_pos())).flatten()
         .is_some_and(|p| !menu.contains(p) && !rect.contains(p));
-    if outside { return Some(usize::MAX); }
-    clicked_index
+    if outside { return (Some(usize::MAX), menu); }
+    (clicked_index, menu)
 }
 fn paint_rule(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(SHEET_W, 1.0), Sense::hover());
@@ -740,34 +776,67 @@ fn paint_rule(ui: &mut Ui) {
 pub fn popover(app: &mut MptApp, ctx: &egui::Context) {
     if !app.settings_open { return; }
     let mut close = false;
-    let resp = Window::new("mpt.settings.popover")
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .max_height((ctx.content_rect().height() - 52.0).max(200.0))
+    let max_scroll = (ctx.content_rect().height() - 100.0).max(160.0);
+    let resp = egui::Area::new(sid("mpt.settings.popover"))
+        .order(egui::Order::Foreground)
         .anchor(Align2::RIGHT_TOP, Vec2::new(-8.0, 42.0))
-        .frame(egui::Frame::new().fill(SURFACE_RAISED).stroke(Stroke::new(1.0, LINE_STRONG))
-            .corner_radius(5.0).shadow(egui::epaint::Shadow::NONE).inner_margin(egui::Margin::symmetric(18, 15)))
         .show(ctx, |ui| {
-            ui.set_width(SHEET_W);
-            // Keep the picker, if open, on the same sheet layer as the fields.
-            // Its small fixed area is positioned above the trigger; a nested
-            // higher layer avoids clipping it by the settings scroll viewport.
-            egui::ScrollArea::vertical().id_salt("mpt.settings.scroll").auto_shrink([false, true])
-                .max_height((ctx.content_rect().height() - 86.0).max(160.0))
-                .show(ui, |ui| paint_sheet(app, ui, &mut close));
+            egui::Frame::new()
+                .fill(SURFACE_RAISED)
+                .stroke(Stroke::new(1.0, LINE_STRONG))
+                .corner_radius(5.0)
+                .shadow(egui::epaint::Shadow::NONE)
+                .inner_margin(egui::Margin::symmetric(18, 15))
+                .show(ui, |ui| {
+                    // Fixed sheet width. The scroll viewport gets its height
+                    // from the window, not from the area's previous frame, so
+                    // the sheet opens at its true size on the first painted
+                    // frame and grows only when Advanced is expanded.
+                    ui.set_width(SHEET_W);
+                    let viewport = Rect::from_min_size(
+                        ui.cursor().min,
+                        Vec2::new(SHEET_W, max_scroll),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(viewport)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            ui.set_width(SHEET_W);
+                            egui::ScrollArea::vertical()
+                                .id_salt("mpt.settings.scroll")
+                                .auto_shrink([false, true])
+                                .max_height(max_scroll)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                    ui.set_width(SHEET_W);
+                                    paint_sheet(app, ui, &mut close);
+                                });
+                        },
+                    );
+                });
         });
+    let sheet = resp.response.rect;
     let just_opened = app.settings_just_opened;
     app.settings_just_opened = false;
-    if !just_opened {
-        if let Some(inner) = resp {
-            // Beware: a field drag or pointer inside the scrollbar is not a click elsewhere.
-            if inner.response.clicked_elsewhere() { close = true; }
-        }
+    if !just_opened && !close {
+        // A click inside the sheet, or inside its chime picker (a separate
+        // foreground layer), must never dismiss it. Everything else does.
+        let picker = app.alarm_palette_rect;
+        let clicked_outside = ctx.input(|i| {
+            i.pointer
+                .any_click()
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+                .is_some_and(|p| !sheet.contains(p) && !picker.is_some_and(|r| r.contains(p)))
+        });
+        if clicked_outside { close = true; }
     }
     if ctx.input(|i| i.key_pressed(Key::Escape)) { close = true; }
     if close {
         app.alarm_palette_open = false;
+        app.alarm_palette_rect = None;
         app.settings_draft = SettingsDraft::from_settings(&app.settings);
         app.proxy_test.lock().unwrap_or_else(|e| e.into_inner()).clear_result();
         app.settings_open = false;

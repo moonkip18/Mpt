@@ -307,6 +307,10 @@ impl SettingsState {
         store.flush();
     }
 
+    pub fn saved_timezone(store: &Store) -> Option<String> {
+        store.prefs_get_string(TIMEZONE_KEY).filter(|s| !s.is_empty())
+    }
+
     pub fn save_timezone(store: &mut Store, timezone: &str) {
         if timezone.is_empty() {
             return;
