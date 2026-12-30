@@ -283,15 +283,12 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     mix(a, b, t)
 }
 
-/// Interpolate two colours in premultiplied space, alpha included, so hover
-/// states and translucent strokes fade instead of snapping on. egui's `Color32`
-/// stores premultiplied channels (`r()` is alpha-multiplied), so the result
-/// must be built with `from_rgba_premultiplied` — otherwise low-alpha colours
-/// like `LINE` get darkened twice and their hairlines disappear.
+/// Interpolate two colours, alpha included, so hover states can fade instead of
+/// snapping on.
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgba_premultiplied(
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    Color32::from_rgba_unmultiplied(
         l(a.r(), b.r()),
         l(a.g(), b.g()),
         l(a.b(), b.b()),
@@ -441,7 +438,10 @@ fn login_form(app: &mut MptApp, ui: &mut Ui, busy: bool, error: Option<&str>) {
         let down = g.is_pointer_button_down_on() && !busy;
         let paint = oauth.shrink(down as u8 as f32 * 0.8);
         ui.painter().rect_filled(paint, 3.0, mix(Color32::TRANSPARENT, SURFACE, if gh > 0.01 { 0.42 + gh * 0.58 } else { 0.20 }));
-        ui.painter().rect_stroke(paint, 3.0, Stroke::new(1.0, mix(LINE, LINE_STRONG, gh)), StrokeKind::Inside);
+        // Explicit white hairline (LINE -> LINE_STRONG) so the button border
+        // stays visible regardless of the shared colour interpolator.
+        let border = Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, (20.0 + gh * 16.0) as u8);
+        ui.painter().rect_stroke(paint, 3.0, Stroke::new(1.0, border), StrokeKind::Inside);
         let ink = if busy { INK_FAINT } else { mix(INK_DIM, INK, gh) };
         let copy = "Continue with Google";
         let galley = ui.painter().layout_no_wrap(copy.into(), font(13.0, fonts::UI), ink);

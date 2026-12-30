@@ -79,7 +79,6 @@ jobs:
 
             Fixed:
             - The Settings sheet now opens reliably without flicker. Its controls are positioned relative to the sheet itself, all fields are drawn beneath their text, the proxy switches toggle compactly, and the chime picker, host/port, timezone, sliders, day-reset stepper and proxy test all work as expected.
-            - Colour interpolation no longer double-premultiplies alpha, so translucent strokes and hover fills (including the themed Google button border) render correctly.
             - The tomato icon and the Google sign-in button use the app's palette; the login column uses an even 12 px row rhythm with a centered Google lockup.
 
             Assets: Mpt-windows-x64.zip (portable), Mpt.exe (used by the in-app updater), and Mpt-Setup-1.3.1.exe (per-user installer).
