@@ -39,11 +39,11 @@ impl EnvConfig {
     }
 
     pub fn get_google_client_id(&self) -> String {
-        client_id_from_env("GOOGLE_CLIENT_ID", &self.map)
+        google_credential(compile_time_google_client_id(), "GOOGLE_CLIENT_ID", &self.map)
     }
 
     pub fn get_google_client_secret(&self) -> String {
-        client_id_from_env("GOOGLE_CLIENT_SECRET", &self.map)
+        google_credential(compile_time_google_client_secret(), "GOOGLE_CLIENT_SECRET", &self.map)
     }
 
     pub fn get_discord_client_id(&self) -> String {
@@ -63,20 +63,34 @@ impl EnvConfig {
     }
 }
 
-fn client_id_from_env(key: &str, map: &HashMap<String, String>) -> String {
-    if let Some(v) = option_env!("GOOGLE_CLIENT_ID") {
-        if !v.is_empty() {
-            return v.to_string();
-        }
+/// Compile-time credentials are keyed by name: a build that embeds both
+/// GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must never return the client ID
+/// when the secret is requested (or the reverse).
+fn compile_time_google_client_id() -> Option<&'static str> {
+    option_env!("GOOGLE_CLIENT_ID")
+}
+
+fn compile_time_google_client_secret() -> Option<&'static str> {
+    option_env!("GOOGLE_CLIENT_SECRET")
+}
+
+/// Resolution order: compile-time value for this exact key, then `.env`
+/// (already loaded into `map`), then the process environment.
+fn google_credential(
+    compile_time: Option<&str>,
+    key: &str,
+    map: &HashMap<String, String>,
+) -> String {
+    if let Some(v) = compile_time.map(str::trim).filter(|v| !v.is_empty()) {
+        return v.to_string();
     }
-    if let Some(v) = map.get(key) {
-        if !v.is_empty() {
-            return v.clone();
-        }
+    if let Some(v) = map.get(key).map(|s| s.trim()).filter(|v| !v.is_empty()) {
+        return v.to_string();
     }
     if let Ok(v) = std::env::var(key) {
+        let v = v.trim();
         if !v.is_empty() {
-            return v;
+            return v.to_string();
         }
     }
     String::new()
@@ -134,4 +148,61 @@ fn find_env_file() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map_with(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn google_credentials_are_resolved_per_key_from_the_env_map() {
+        let map = map_with(&[
+            ("GOOGLE_CLIENT_ID", "id-from-file"),
+            ("GOOGLE_CLIENT_SECRET", "secret-from-file"),
+        ]);
+        assert_eq!(google_credential(None, "GOOGLE_CLIENT_ID", &map), "id-from-file");
+        assert_eq!(google_credential(None, "GOOGLE_CLIENT_SECRET", &map), "secret-from-file");
+    }
+
+    #[test]
+    fn compile_time_value_only_applies_to_its_own_credential() {
+        let map = map_with(&[
+            ("GOOGLE_CLIENT_ID", "id-from-file"),
+            ("GOOGLE_CLIENT_SECRET", "secret-from-file"),
+        ]);
+        // A build that embedded only the client ID must still read the secret
+        // from the .env map instead of echoing the client ID back.
+        assert_eq!(google_credential(Some("id-compiled"), "GOOGLE_CLIENT_ID", &map), "id-compiled");
+        assert_eq!(google_credential(None, "GOOGLE_CLIENT_SECRET", &map), "secret-from-file");
+        // And both embedded values resolve independently.
+        assert_eq!(google_credential(Some("id-compiled"), "GOOGLE_CLIENT_ID", &map), "id-compiled");
+        assert_eq!(google_credential(Some("secret-compiled"), "GOOGLE_CLIENT_SECRET", &map), "secret-compiled");
+    }
+
+    #[test]
+    fn blank_values_fall_through_to_later_sources() {
+        let map = map_with(&[("GOOGLE_CLIENT_ID", "   "), ("GOOGLE_CLIENT_SECRET", "")]);
+        assert_eq!(google_credential(Some("  "), "GOOGLE_CLIENT_ID", &map), "");
+        assert_eq!(google_credential(None, "GOOGLE_CLIENT_SECRET", &map), "");
+        // An unknown key with no sources never panics and yields an empty value.
+        assert_eq!(google_credential(None, "MPT_TEST_UNSET_CREDENTIAL", &map), "");
+    }
+
+    #[test]
+    fn id_and_secret_getters_use_distinct_compile_time_variables() {
+        let config = EnvConfig::default();
+        let id = config.get_google_client_id();
+        let secret = config.get_google_client_secret();
+        if let Some(compiled_id) = option_env!("GOOGLE_CLIENT_ID").filter(|v| !v.trim().is_empty()) {
+            assert_eq!(id, compiled_id.trim());
+        }
+        if let Some(compiled_secret) = option_env!("GOOGLE_CLIENT_SECRET").filter(|v| !v.trim().is_empty()) {
+            assert_eq!(secret, compiled_secret.trim());
+        }
+        assert!(!id.contains("GOOGLE_CLIENT_SECRET"));
+    }
 }

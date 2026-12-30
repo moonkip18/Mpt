@@ -25,6 +25,9 @@ struct Mote {
 pub struct Background {
     motes: Vec<Mote>,
     last_time: f64,
+    /// Scratch buffer for projected mote positions, reused every frame so the
+    /// backdrop does not allocate on the paint path.
+    projected: Vec<Pos2>,
     /// holiday:: snow — shares this backdrop's world, coordinates and lighting.
     snow: Option<crate::holiday::Snow>,
 }
@@ -57,6 +60,7 @@ impl Background {
         Self {
             motes,
             last_time: 0.0,
+            projected: Vec::with_capacity(COUNT),
             snow: crate::holiday::HOLIDAY_ENABLED.then(|| crate::holiday::Snow::new(ctx)),
         }
     }
@@ -118,26 +122,23 @@ impl Background {
             );
         }
 
-        let pos: Vec<Pos2> = self
-            .motes
-            .iter()
-            .map(|m| {
-                let p = Pos2::new(
-                    rect.min.x + m.x * rect.width(),
-                    rect.min.y + m.y * rect.height(),
-                );
-                p
-            })
-            .collect();
+        let pos = &mut self.projected;
+        pos.clear();
+        let (w, h) = (rect.width(), rect.height());
+        for m in &self.motes {
+            pos.push(Pos2::new(rect.min.x + m.x * w, rect.min.y + m.y * h));
+        }
 
-        // Hairline links first, so dots sit on top of them.
+        // Hairline links first, so dots sit on top of them. Squared distances
+        // avoid a sqrt for every pair on every frame.
+        let max_sq = LINK_DISTANCE * LINK_DISTANCE;
         for i in 0..pos.len() {
             for j in (i + 1)..pos.len() {
-                let d = pos[i].distance(pos[j]);
-                if d > LINK_DISTANCE || d < 1.0 {
+                let d_sq = pos[i].distance_sq(pos[j]);
+                if d_sq > max_sq || d_sq < 1.0 {
                     continue;
                 }
-                let falloff = 1.0 - d / LINK_DISTANCE;
+                let falloff = 1.0 - d_sq.sqrt() / LINK_DISTANCE;
                 let alpha = (falloff * falloff * 13.0 * dim) as u8;
                 if alpha == 0 {
                     continue;

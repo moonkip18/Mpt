@@ -206,7 +206,6 @@ impl Snow {
         let dt = dt.clamp(0.0, 0.1);
         self.time += dt;
         let time = self.time;
-        let density = density();
         // Very slow, gentle air current; combined with each flake's two-tone
         // drift this reads as floating rather than a mechanical oscillation.
         let breeze = (time * 0.09).sin() * 0.003 + (time * 0.037).cos() * 0.002;
@@ -241,7 +240,7 @@ impl Snow {
             None
         };
 
-        let active = ((self.flakes.len() as f32 * density).ceil() as usize).min(self.flakes.len());
+        let active = self.active_count(rect);
         let rng = &mut self.rng;
         for f in self.flakes.iter_mut().take(active) {
             // Tumbling gently modulates fall speed and horizontal drift.
@@ -290,7 +289,7 @@ impl Snow {
         if !enabled() {
             return;
         }
-        let active = ((self.flakes.len() as f32 * density()).ceil() as usize).min(self.flakes.len());
+        let active = self.active_count(rect);
         let mut meshes: [Mesh; 4] = std::array::from_fn(|i| Mesh::with_texture(self.sprites[i].id()));
         for f in self.flakes.iter().take(active) {
             self.push_flake(&mut meshes, rect, dim, f);
@@ -300,6 +299,15 @@ impl Snow {
                 painter.add(Shape::mesh(mesh));
             }
         }
+    }
+
+    /// How many flakes this window size should carry. Density is authored for
+    /// the full 1180x760 window; scaling by area keeps the mini player (and
+    /// small resizes) from looking like a blizzard and saves paint work there.
+    fn active_count(&self, rect: Rect) -> usize {
+        let area_scale = ((rect.width() * rect.height()) / (1180.0 * 760.0)).clamp(0.08, 1.0);
+        ((self.flakes.len() as f32 * density() * area_scale).ceil() as usize)
+            .min(self.flakes.len())
     }
 
     /// Append one rotated, textured snow-crystal quad to the mesh for its sprite.

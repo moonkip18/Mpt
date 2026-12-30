@@ -514,9 +514,6 @@ impl eframe::App for MptApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // The clock and the spinners animate; 200 ms is plenty for a 1 s clock.
-        ctx.request_repaint_after(Duration::from_millis(200));
-
         self.handle_focus(&ctx);
         self.handle_close_budget(&ctx);
         crate::ui::settings_dot::pump_proxy_check(self, &ctx);
@@ -588,6 +585,12 @@ impl eframe::App for MptApp {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (guard.auth.is_authenticated(), guard.auth.is_loading)
         };
+        // Repaint cadence: the study clock only needs a few ticks a second,
+        // and the login screen is static (hover animations and snowfall request
+        // their own frames), so an idle login window stays event-driven.
+        if authenticated || loading {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         if authenticated {
             if !self.subjects_ready {
                 self.subjects_ready = true;

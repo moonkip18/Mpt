@@ -12,10 +12,6 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
-    env:
-      # Both Google credentials are stored as repository secrets. Never put
-      # them in workflow code; a missing client id just hides Google's button.
-      MPT_GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
     steps:
       - uses: actions/checkout@v4
 
@@ -35,7 +31,8 @@ jobs:
         env:
           # Build-time credentials are compiled in. A missing secret is simply
           # not set: the build still succeeds and Google's button stays hidden.
-          GOOGLE_CLIENT_ID: ${{ env.MPT_GOOGLE_CLIENT_ID }}
+          # Keep both names exact: src/config.rs reads each one separately.
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
         run: cargo build --release --locked
 
@@ -78,7 +75,24 @@ jobs:
             Mpt.exe
             Mpt-Setup-*.exe
           body: |
-            This is version 1.2.4 — settings and snowfall polish on top of 1.2.3.
+            This is version 1.3.0 — Pomodoro, an opt-in SOCKS5 proxy for YPT, and Google sign-in.
+
+            Added:
+            - Pomodoro mode beside Stopwatch: editable focus (1-360 min) and break (1-180 min) durations (default 25/5), automatic Focus to local break to Ready transitions, and `End focus` / `End break` controls. Completed focus blocks are recorded to YPT (or the offline queue); breaks stay local. The active block latches its targets and restores them from the session snapshot, so editing settings mid-block never resizes it.
+            - A drawn tomato animation on the Pomodoro clock, Pomodoro state text, a Pomodoro branch in the mini player, and five built-in synthesized focus chimes with preview, sound/notification toggles and a Windows toast notification.
+            - An opt-in SOCKS5 proxy (off by default) applied only to YPT requests (and optionally Google's token/JWKS requests), using remote DNS (`socks5h`). Off leaves normal system/direct routing untouched; the updater stays direct and Windows proxy/VPN settings are never modified. Live route switching applies to every API client without restarting workers. The settings sheet includes host/port validation, a status line and a real HTTPS connection test.
+            - Google sign-in (Desktop OAuth loopback + PKCE) when `GOOGLE_CLIENT_ID` is configured at build time. ID tokens are verified against Google's JWKS with issuer, audience, expiry and nonce checks. The GitHub workflow passes the repository secrets into release builds; without them the Google button stays hidden.
+            - A footer indicator when the proxy is enabled.
+
+            Fixed:
+            - Google client-secret lookup no longer resolves to the client ID when both compile-time credentials are present.
+            - Refreshed deprecated egui calls and cleaned up compiler warnings.
+
+            Assets: Mpt-windows-x64.zip (portable), Mpt.exe (used by the in-app updater), and Mpt-Setup-1.3.0.exe (per-user installer).
+
+            ---
+
+            Earlier in 1.2.4 — settings and snowfall polish on top of 1.2.3.
 
             Fixed:
             - The settings panel now closes reliably via the close glyph, Escape, or clicking outside.

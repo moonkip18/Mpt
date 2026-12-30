@@ -12,68 +12,18 @@ Dark, hairline-ruled, one red accent.
 
 ## What it does
 
-Five things, on purpose:
+Seven things, on purpose:
 
 1. **Timer** — start / pause (rest) / stop, written to YPT with `POST /study/start`, `POST /study/stop` and `POST /study/study-plan/rest`. A session snapshots itself to disk, so a crash or a restart restores it instead of losing the time.
+   **Pomodoro** sits beside Stopwatch: editable focus (1–360 min) and break (1–180 min) durations (default 25 / 5), automatic Focus → local break → Ready transitions, `End focus` / `End break` controls, a drawn tomato on the focus clock, five synthesized chimes with preview, sound/notification toggles and a Windows toast. Focus completions go to YPT (or the offline queue); breaks stay local. The active block latches its targets and restores them from the snapshot, so editing settings mid-block never resizes it.
 2. **Subjects** — the same subject list as the account, with colours. Pick one with a click before starting; the strip shows as many chips as fit and the `›` control lists all of them, with today's time beside each. While a session is running the list is locked, so a stray click cannot move minutes to the wrong subject.
 3. **Today by subject** — the right-hand panel is always visible: every subject studied today with its hours, a thin bar sized against your biggest subject, and the live remainder of a running session folded in. Sessions logged on the phone count too, not just the ones started here.
 4. **Offline queue** — a stop that cannot reach YPT is saved locally and replayed later — on the next sign-in, or with the *sync now* link in the panel. A duplicate guard asks the server whether that session is already there before posting, so a lost response does not become a double entry.
-5. **Group presence** — the lower part of the right panel shows the top 4 members of the selected group by **today's study time**, not only people who are live right now. Each member gets a procedural **studicon** character (a small drawn figure whose expression and energy grow with hours studied, with blinking eyes and a pulsing glow while they are studying), plus their name and today's time. A group switcher menu lets you pick among your groups (auto-sized to the group names, with a live count badge and a dot per other group); the panel shows `No activity today` when nobody in the group has studied yet. Presence refreshes every 30 seconds and pauses while offline.
+5. **Google sign-in** — when `GOOGLE_CLIENT_ID` is configured at build time, a Google button appears on the login screen. It uses the Desktop OAuth loopback + PKCE flow and verifies the returned ID token against Google's JWKS (issuer, audience, expiry, nonce).
+6. **Opt-in SOCKS5 proxy** — off by default. When on, only YPT requests (and optionally Google's token/JWKS requests) go through `socks5h://host:port` with remote DNS; the updater stays direct, normal system/direct routing is untouched when off, and Windows proxy/VPN settings are never modified. Route changes apply to every API client on the next request without restarting workers, and the settings sheet has host/port validation, a status line and a real HTTPS connection test.
+7. **Group presence** — the lower part of the right panel shows the top 4 members of the selected group by **today's study time**, not only people who are live right now. Each member gets a procedural **studicon** character (a small drawn figure whose expression and energy grow with hours studied, with blinking eyes and a pulsing glow while they are studying), plus their name and today's time. A group switcher menu lets you pick among your groups (auto-sized to the group names, with a live count badge and a dot per other group); the panel shows `No activity today` when nobody in the group has studied yet. Presence refreshes every 30 seconds and pauses while offline.
 
 Plus a **mini player**: the same window, shrunk to 360×148 and pinned on top, with subject, clock and the two actions that matter.
-
-## What's new in 1.2.4
-
-- Fixed the settings panel so the close glyph, Escape, and clicking outside reliably dismiss it.
-- Snowfall is now clearly visible by default: snow is on at launch, density defaults to 100%, and a new **Opacity** slider (default 85%) lets you tune how bright the falling crystals are. Flakes are slightly larger and brighter while the backdrop still steps back behind the study UI, so the falling snow stays the focus.
-- Aligned every settings row's controls to a consistent right margin so the panel reads cleanly.
-
-## Earlier in 1.2.3
-
-- A **settings button** (a small gear beside Minimize in the title bar) consolidates every app-level setting in one place: gentle snowfall (on and permanent by default, toggleable at any time), snowfall density, the study-day rollover hour, the YPT timezone, and offline mode. Changes save automatically and take effect immediately, with eased, damped control animations.
-- A quiet Christmas theme: small, subtle snowfall that lives in the app's own drifting backdrop (painted behind the UI, sharing its depth and dimming rather than sitting on top as an overlay), plus small Santa hats on the studicon characters.
-- Snowflakes use original embedded six-fold crystal textures and fall in three depth layers with a gentle two-tone drift and slow tumble — no artificial glow. Moving the cursor drags a soft wake through falling flakes in the air; nothing settles or piles up on the UI. The whole feature is enabled by default and can be switched off from the settings button (which also removes the Santa hats and stops the extra snow repaints).
-- Everything holiday-related is isolated in `src/holiday.rs` behind a `HOLIDAY_ENABLED` compile-time flag and a persisted `SNOW_ENABLED` runtime switch — flip the flag off (or delete the module and its `holiday::` call sites) to remove the theme cleanly in a future release. Its snowflake textures are embedded in the binary; no external downloads or new dependencies.
-- Polish and animation pass: eased, damped hover transitions on the smaller controls (offline strip, footer and mini-player buttons, group tab, subject menus, update label, password reveal), tactile press feedback on the study action buttons and window chrome, and pointing-hand cursors where they were missing.
-- Improved in-app auto-update: checks GitHub for a newer release on every launch (and again when returning to the app after a cooldown). Clicking the update label shows an inline progress bar with live percentage and download speed; when the download finishes, a **Restart** button replaces it and applies the update on click.
-
-## Earlier in 1.2.2
-
-- Fixed offline auto-replay: the connectivity probe now makes a real authenticated request, so a dropped connection no longer exits offline mode prematurely and burns through the retry cap on queued sessions.
-- Enqueues from the timer thread now refresh the offline worker's shared queue immediately, so queued stops show up in the panel and trigger replay without waiting for the next launch.
-- Signing out now clears the offline queue and the active session snapshot, so switching accounts can never replay one account's sessions onto another.
-- Pausing no longer wipes the other subjects' totals from the day's panel when a stop response omits daily totals.
-- Group presence no longer deletes the stored sign-in token on a transient rejection, and its read-only splash call now reuses the shared store.
-- Google sign-in responses are valid HTTP, and Escape cancels a pending Google sign-in instead of blocking the auth worker for 180 seconds.
-- The in-app updater fixes a version-comparison typo and verifies the downloaded executable against GitHub's SHA-256 digest before applying it.
-- Settings defaults are consistent across the app, the day-reset hour is honoured in daily-log queries, persistence writes are atomic, mutex poisoning no longer cascades across threads, and the header/panel totals and date always agree.
-
-## Earlier in 1.2.1
-
-- Queued offline sessions now replay automatically once the connection returns, even when offline mode was only inferred from a dropped connection (and the queue is probed again when the window regains focus).
-- Signing out resets the boot/settle state, so the next account waits for its own timer bootstrap.
-- Group presence now stops all polling while signed out, keeps the last known group list when a refresh fails, shows a `Loading…` state while switching groups, and refreshes non-selected groups less often (selected group every 30 s, others every 2 min).
-- Offline sync stops the pass on a dead network instead of timing out once per queued session, and skips sessions that hit the 10-attempt retry cap.
-- The in-app updater only offers strictly newer versions, so a lower release tag can never trigger a downgrade.
-- Removed the unused avatar cache/prefetch and CDN avatar helper path; studicons are drawn locally.
-- Added unit tests for daily stats, offline queue persistence/retry, timer snapshot restore, API client request/error handling and updater version comparison.
-
-## Earlier in 1.2
-
-- Group presence reached the study screen with the studicon avatar strip, live indicators, group switcher dropdown and an empty-state placeholder.
-- Sign-out no longer blocks the UI thread while stopping a live session.
-- Offline queue persistence, token expiry handling, timer rest/rollover/snapshot edge cases and update rollback were hardened.
-- Visual polish: smooth hover/menu transitions, faster long-name ellipsizing, and the mini player shares the same ellipsis helper.
-
-## How the numbers stay honest
-
-`/logs/day` returns both per-subject totals (`ss`) and the raw session list (`ls`). Summing both double counts every subject. Mpt parses the payload once, in `src/daily_stats.rs`:
-
-- Each list is summed on its own, then the larger total wins per subject — so a session YPT stored in only one of them still shows, and one stored in both is still counted once.
-- A dated request that comes back empty is retried without `date`, because YPT buckets the day in the account's timezone, which may not be the machine's.
-- The panel refreshes every 30 s, on window focus, and after every stop.
-- The running session is added as a *delta* (`elapsed − last synced`), so a pause that already reached the server is never counted again.
-- The panel therefore matches the phone, plus the seconds not yet sent.
 
 ## Install
 
@@ -97,7 +47,7 @@ A `.env` is optional and only needed for Google sign-in:
 copy .env.example .env    # fill GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
 ```
 
-Without it the Google button is hidden; e-mail and password always works.
+Release builds receive `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` from repository secrets in GitHub Actions. Without either source the Google button is hidden; e-mail and password always works.
 
 ## Where things live
 

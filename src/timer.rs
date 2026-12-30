@@ -335,7 +335,7 @@ impl TimerController {
     /// while keeping the automated post guarded by `overrun_posted`.
     fn pomodoro_wake_delay(&self) -> Option<StdDuration> {
         let now = self.now();
-        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = &guard.timer;
         if t.busy || !t.is_pomodoro() {
             return None;
@@ -793,7 +793,7 @@ impl TimerController {
     }
 
     fn stop(&mut self) {
-        let (running, resting, mode, target) = {
+        let (running, resting, mode, _target) = {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let t = &mut guard.timer;
             if t.busy {

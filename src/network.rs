@@ -311,14 +311,19 @@ mod tests {
         let mut state = ProxyCheckState::default();
         let route = Some(SocksRoute { host: "127.0.0.1".into(), port: 10808 });
         let (first_id, _, _, _) = state.start(true, route.clone(), true).unwrap();
-        assert!(state.start(true, route, true).is_none(), "clicking again does not duplicate");
-        assert!(state.finish(first_id, TestResult { ok: true, message: "Connected".into() }));
-        let (second_id, _, _, _) = state.start(false, None, true).unwrap();
-        // A late success from the SOCKS draft cannot paint the direct draft green.
+        // Clicking Test again restarts the check; the earlier reply cannot
+        // complete the newer request or label it with the old result.
+        let (second_id, _, _, _) = state.start(true, route.clone(), true).unwrap();
+        assert_ne!(second_id, first_id);
         assert!(!state.finish(first_id, TestResult { ok: true, message: "Connected".into() }));
         assert!(state.is_testing());
-        state.clear_result();
+        assert!(state.finish(second_id, TestResult { ok: true, message: "Connected".into() }));
+        let (third_id, _, _, _) = state.start(false, None, true).unwrap();
+        // A late success from the SOCKS draft cannot paint the direct draft green.
         assert!(!state.finish(second_id, TestResult { ok: true, message: "Connected".into() }));
+        assert!(state.is_testing());
+        state.clear_result();
+        assert!(!state.finish(third_id, TestResult { ok: true, message: "Connected".into() }));
         assert!(state.testing.is_none());
         assert!(state.result.is_none());
     }

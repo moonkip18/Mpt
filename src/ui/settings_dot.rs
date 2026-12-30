@@ -201,7 +201,7 @@ fn number_field(ui: &mut Ui, rect: Rect, value: &mut String, hint: &str, id: Id,
         .id(id).hint_text(hint)
         .font(egui::FontSelection::FontId(font(12.0, fonts::MONO)))
         .text_color(if valid { INK } else { ACCENT })
-        .horizontal_align(egui::Align::Center)
+        .align(egui::Align2::CENTER_CENTER)
         .frame(egui::Frame::NONE));
     let line = if !valid { ACCENT_SOFT } else if resp.has_focus() { INK_FAINT } else { LINE_STRONG };
     ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, line), StrokeKind::Inside);

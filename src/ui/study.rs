@@ -46,14 +46,21 @@ struct Snap {
     user_name: String,
     day_reset_hour: i64,
     settings: crate::settings::SettingsState,
+    /// Today's per-subject numbers, computed once per frame and shared by the
+    /// header, the subject panel and the all-subjects menu so they agree and
+    /// the offline grouping is not repeated for every reader.
+    stats: crate::daily_stats::DailyStats,
 }
 
 fn snapshot(app: &MptApp, frame_time: f64) -> Snap {
     let guard = app.shared.lock().unwrap_or_else(|e| e.into_inner());
+    let timer = guard.timer.clone();
+    let offline = guard.offline.clone();
+    let stats = effective_stats(&timer, &offline, app.day_reset_hour);
     Snap {
-        timer: guard.timer.clone(),
+        timer,
         frame_time,
-        offline: guard.offline.clone(),
+        offline,
         groups: guard.groups.clone(),
         user_name: guard
             .auth
@@ -63,26 +70,31 @@ fn snapshot(app: &MptApp, frame_time: f64) -> Snap {
             .unwrap_or_default(),
         day_reset_hour: app.day_reset_hour,
         settings: app.settings.clone(),
+        stats,
     }
 }
 
 /// Today's per-subject numbers as shown in the panel: server stats plus any
 /// queued offline stops for this study day, plus the live unsynced clock.
 /// Both the header total and the panel use this so they never disagree.
-fn effective_stats(snap: &Snap) -> crate::daily_stats::DailyStats {
-    if !snap.offline.wants_offline() {
-        return snap.timer.display_stats();
+fn effective_stats(
+    timer: &TimerState,
+    offline: &OfflineSyncState,
+    day_reset_hour: i64,
+) -> crate::daily_stats::DailyStats {
+    if !offline.wants_offline() {
+        return timer.display_stats();
     }
-    let today = snap.timer.stats.date.clone();
+    let today = &timer.stats.date;
     let mut grouped: Vec<(i64, String, i64)> = Vec::new();
-    for s in &snap.offline.pending_sessions {
+    for s in &offline.pending_sessions {
         let date = crate::utils::study_date::get_study_date_string(
             chrono::DateTime::from_timestamp_millis(s.start_at)
                 .map(|d| d.with_timezone(&chrono::Local))
                 .unwrap_or_else(chrono::Local::now),
-            snap.day_reset_hour as u32,
+            day_reset_hour as u32,
         );
-        if date != today {
+        if &date != today {
             continue;
         }
         if let Some(g) = grouped.iter_mut().find(|g| g.0 == s.subject_id) {
@@ -91,14 +103,14 @@ fn effective_stats(snap: &Snap) -> crate::daily_stats::DailyStats {
             grouped.push((s.subject_id, s.subject_title.clone(), s.study_ms));
         }
     }
-    let mut stats = snap.timer.stats.clone();
+    let mut stats = timer.stats.clone();
     for (id, title, ms) in &grouped {
         stats = stats.with_live_delta(Some(*id), Some(title.as_str()), *ms);
     }
     stats.with_live_delta(
-        snap.timer.current_subject.as_ref().map(|s| s.id),
-        snap.timer.current_subject.as_ref().map(|s| s.title.as_str()),
-        snap.timer.live_delta_ms(),
+        timer.current_subject.as_ref().map(|s| s.id),
+        timer.current_subject.as_ref().map(|s| s.title.as_str()),
+        timer.live_delta_ms(),
     )
 }
 
@@ -241,7 +253,7 @@ fn header(ui: &mut Ui, inner: Rect, snap: &Snap) {
     ui.painter().text(
         Pos2::new(right, inner.min.y + 15.0),
         Align2::RIGHT_TOP,
-        format_hm(effective_stats(snap).total_ms),
+        format_hm(snap.stats.total_ms),
         font(26.0, fonts::MONO),
         INK,
     );
@@ -562,7 +574,7 @@ fn all_subjects_menu(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, snap: &
     };
     let x = anchor.min.x.min(ui.max_rect().max.x - 244.0).max(ui.max_rect().min.x + 4.0);
 
-    let stats = snap.timer.display_stats();
+    let stats = &snap.stats;
     let current_id = snap.timer.current_subject.as_ref().map(|s| s.id);
     let enabled = !snap.timer.is_running && !snap.timer.is_resting;
 
@@ -926,7 +938,7 @@ fn action_button(
 }
 
 fn resp_id(ui: &Ui, tag: &str) -> Id {
-    ui.id().with(tag)
+    ui.scope_id().with(tag)
 }
 
 fn notice_line(app: &mut MptApp, ui: &mut Ui, rect: Rect, notice: &str) {
@@ -972,7 +984,7 @@ fn subject_panel(app: &mut MptApp, ctx: &egui::Context, ui: &mut Ui, rect: Rect,
         Pos2::new(rect.min.x + 20.0, rect.min.y + 26.0),
         Pos2::new(rect.max.x - 20.0, rect.max.y - 18.0),
     );
-    let stats = effective_stats(snap);
+    let stats = &snap.stats;
     let idle = !snap.timer.is_running && !snap.timer.is_resting;
     let current_id = snap.timer.current_subject.as_ref().map(|s| s.id);
 
