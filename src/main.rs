@@ -116,6 +116,8 @@ pub struct MptApp {
     /// Whether the logout requested a processing timer stop or may finish as
     /// soon as the stopped timer worker reports not busy.
     logout_saw_busy: bool,
+    /// Stop has actually been dispatched for this logout request.
+    logout_stop_dispatched: bool,
     /// One-shot: replay the offline queue the first time the study screen shows.
     pub(crate) synced_on_entry: bool,
 
@@ -145,7 +147,6 @@ pub struct MptApp {
     pub(crate) subject_draft: String,
     /// YPT day-reset hour, copied for the UI's offline stats math.
     pub(crate) day_reset_hour: i64,
-    pub(crate) pod_resetting: bool,
     account_done: std::sync::mpsc::Receiver<()>,
     subjects_ready: bool,
 }
@@ -238,6 +239,7 @@ impl MptApp {
             logout_requested: false,
             logout_stop_sent: None,
             logout_saw_busy: false,
+            logout_stop_dispatched: false,
             synced_on_entry: false,
             closing: false,
             close_started: None,
@@ -260,7 +262,6 @@ impl MptApp {
             subject_create_pending: None,
             subject_draft: String::new(),
             day_reset_hour,
-            pod_resetting: false,
             account_done,
             subjects_ready: false,
         }
@@ -401,6 +402,7 @@ impl MptApp {
         self.logout_requested = false;
         self.logout_stop_sent = None;
         self.logout_saw_busy = false;
+        self.logout_stop_dispatched = false;
         self.is_mini = false;
         self.all_subjects_rect = None;
         self.group_menu_rect = None;
@@ -412,43 +414,10 @@ impl MptApp {
         self.loaded_at = None;
         alarm::stop();
         *self.proxy_test.lock().unwrap_or_else(|e| e.into_inner()) = ProxyCheckState::default();
-        if self.pod_resetting {
-            self.pod_resetting = false;
-            self.timer_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
-            // The explicit End break (or the natural break expiry) was the only
-            // reason for this cleanup. A saved sign-in can resume; a pending
-            // focus is never deleted here.
-            if let Some(args) = &self.timer_args {
-                if timer_session_store::TimerSessionStore::load(&args.deps.session_store)
-                    .is_some_and(|snapshot| snapshot.is_resting)
-                {
-                    timer_session_store::TimerSessionStore::clear(&args.deps.session_store);
-                }
-            }
-        } else {
-            if let Some(args) = &self.timer_args {
-                let snapshot = {
-                    let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                    let t = &guard.timer;
-                    t.current_subject.as_ref().filter(|_| t.is_pomodoro() && t.has_session()).map(|s| {
-                        timer_session_store::TimerSessionSnapshot {
-                            subject_id: s.id, subject_title: s.title.clone(),
-                            segment_start_at: t.is_running.then(|| t.segment_start_at.map(|d| d.timestamp_millis())).flatten(),
-                            accumulated_ms: t.accumulated_ms, is_resting: t.is_resting,
-                            rest_start_at: t.is_resting.then(|| t.rest_start_at.map(|d| d.timestamp_millis())).flatten(),
-                            session_rest_ms: t.session_rest_ms, saved_at: chrono::Local::now().timestamp_millis(),
-                            mode: Some(crate::settings::TimerMode::Pomodoro),
-                            focus_target_ms: Some(t.focus_target_ms),
-                            break_target_ms: Some(t.break_target_ms),
-                        }
-                    })
-                };
-                if let Some(snapshot) = snapshot {
-                    timer_session_store::TimerSessionStore::save(&args.deps.session_store, &snapshot);
-                }
-            }
-            // Keep the timer channel until the auth lane acknowledges Logout.
-            // Only then can no old-token request read the per-account queue.
+        // The previous account's session is finished; nothing may restore it
+        // under the next sign-in. Stop has already saved or queued its time.
+        if let Some(args) = &self.timer_args {
+            timer_session_store::TimerSessionStore::clear(&args.deps.session_store);
         }
         // The auth worker returns a receipt after removing both token copies
         // and all prior auth requests have run. Only then is the old queue erased.
@@ -467,55 +436,11 @@ impl MptApp {
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer_booted = false;
         let _ = self.offline_tx.send(OfflineCmd::Reset);
         self.group_tx.send(GroupCmd::Select(None)).ok();
-        if self.pod_resetting {
-            self.pod_resetting = false;
-            if let Some(args) = &self.timer_args {
-                if timer_session_store::TimerSessionStore::load(&args.deps.session_store)
-                    .is_some_and(|s| s.is_resting)
-                {
-                    timer_session_store::TimerSessionStore::clear(&args.deps.session_store);
-                }
-            }
-            let _ = self.auth_tx.send(AuthCmd::ResumeSavedLogin);
-        }
-        // The old timer uses the same shared snapshot as the next worker. Its
-        // in-flight network call may still return; because there is no app
-        // shutdown join, retain the channel until that call cannot mutate state
-        // for the next user. With no requests in flight this closes immediately;
-        // the next sign-in waits for a new epoch only, not a blind delay.
+        // The Stop finished before Logout was sent, so no timer request is in
+        // flight now. Shut the old worker down; the next sign-in starts fresh.
         if let Some(tx) = self.timer_tx.lock().ok().and_then(|mut slot| slot.take()) {
             let _ = tx.send(TimerCmd::Shutdown);
         }
-    }
-
-    /// Account switch, after the previous token-lane requests have settled.
-    /// Saving the active pod first means even a timeout/retry never loses time.
-    pub(crate) fn finish_account_logout(&mut self) {
-        if self.pod_resetting { return; }
-        if let Some(args) = &self.timer_args {
-            let snapshot = {
-                let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                let t = &guard.timer;
-                t.current_subject.as_ref().filter(|_| t.is_pomodoro() && t.has_session()).map(|s| {
-                    timer_session_store::TimerSessionSnapshot {
-                        subject_id: s.id, subject_title: s.title.clone(),
-                        segment_start_at: t.is_running.then(|| t.segment_start_at.map(|d| d.timestamp_millis())).flatten(),
-                        accumulated_ms: t.accumulated_ms, is_resting: t.is_resting,
-                        rest_start_at: t.is_resting.then(|| t.rest_start_at.map(|d| d.timestamp_millis())).flatten(),
-                        session_rest_ms: t.session_rest_ms, saved_at: chrono::Local::now().timestamp_millis(),
-                        mode: Some(crate::settings::TimerMode::Pomodoro),
-                        focus_target_ms: Some(t.focus_target_ms),
-                        break_target_ms: Some(t.break_target_ms),
-                    }
-                })
-            };
-            if let Some(snapshot) = snapshot {
-                timer_session_store::TimerSessionStore::save(&args.deps.session_store, &snapshot);
-            }
-        }
-        // The auth lane no longer sends authenticated requests under the old
-        // token. Clear this account's queue now, before revealing the login.
-        self.auth_tx.send(AuthCmd::Logout).ok();
     }
 
     /// Window focus: refresh the day's totals as soon as the window comes back.
@@ -613,30 +538,46 @@ impl eframe::App for MptApp {
             }
         }
 
-        // Sign-out waits for the worker's Stop to finish, then hands off to the
-        // auth lane. That logout command is ordered after any in-flight YPT
-        // requests, so the queue is cleared only when no old-token request can
-        // still consume it. A local Pomodoro break does not wait on YPT.
+        // Sign-out: stop whatever is active, wait for Stop to finish (it may
+        // queue study time when offline), then reset account UI and queue.
+        // Logout is ordered in the auth lane after any in-flight token requests.
         if self.logout_requested && self.logout_stop_sent.is_none() {
             self.logout_requested = false;
+            self.logout_stop_sent = Some(Instant::now());
+            self.logout_stop_dispatched = false;
             let state = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.clone();
             self.logout_saw_busy = state.busy;
-            self.logout_stop_sent = Some(Instant::now());
-            if state.is_pomodoro() && !state.busy {
-                self.pod_resetting = true;
-                self.complete_logout();
-                return;
+            if !state.busy {
+                if state.has_session() {
+                    self.send_timer(TimerCmd::Stop);
+                    self.logout_stop_dispatched = true;
+                } else {
+                    self.complete_logout();
+                }
             }
-            if !state.busy { self.send_timer(TimerCmd::Stop); }
         }
-        if self.logout_stop_sent.is_some() {
+        if let Some(sent_at) = self.logout_stop_sent {
             let state = self.shared.lock().unwrap_or_else(|e| e.into_inner()).timer.clone();
-            let done = (!self.logout_saw_busy && !state.busy)
-                || (self.logout_saw_busy && !state.busy)
-                || self.logout_stop_sent.is_some_and(|t| t.elapsed() >= Duration::from_secs(17));
-            if done {
-                self.finish_account_logout();
-                let _ = self.account_done.try_recv();
+            self.logout_saw_busy |= state.busy;
+            if !state.busy && !self.logout_stop_dispatched {
+                // A busy start/stop just settled; now stop the live session.
+                if state.has_session() {
+                    self.send_timer(TimerCmd::Stop);
+                    self.logout_stop_dispatched = true;
+                } else {
+                    self.complete_logout();
+                }
+            } else if self.logout_stop_dispatched && !state.busy {
+                // The worker has finished the Stop and cleared the session.
+                if !state.has_session() {
+                    self.complete_logout();
+                } else if sent_at.elapsed() >= Duration::from_secs(17) {
+                    self.complete_logout();
+                }
+            } else if sent_at.elapsed() >= Duration::from_secs(17) {
+                // Client HTTP timeout is 15 s; recover the UI if the worker is
+                // stuck. No second Stop is sent from the UI thread.
+                self.complete_logout();
             }
         }
         if self.account_done.try_recv().is_ok() {

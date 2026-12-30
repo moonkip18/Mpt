@@ -10,7 +10,6 @@ use eframe::egui::{
 };
 
 use crate::groups::STRIP_SLOTS;
-use crate::settings::AlarmSound as PodSound;
 use crate::models::GroupMemberModel;
 use crate::offline_sync::OfflineCmd;
 use crate::state::{GroupsState, OfflineSyncState, TimerState};

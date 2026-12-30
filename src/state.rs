@@ -117,7 +117,12 @@ impl TimerState {
     }
 
     pub fn focused_ms(&self) -> i64 {
-        self.session_elapsed_ms.min(self.focus_ceiling_ms).max(0)
+        if self.is_pomodoro() && self.focus_ceiling_ms > 0 {
+            self.session_elapsed_ms.min(self.focus_ceiling_ms).max(0)
+        } else {
+            // Stopwatch (including paused/resting) counts the elapsed clock.
+            self.session_elapsed_ms.max(0)
+        }
     }
 
     /// Remaining focus time or break time. Only a Pomodoro Pod uses this;

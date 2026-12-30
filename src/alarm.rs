@@ -318,19 +318,12 @@ fn play_sound(sound: AlarmSound) {
     let bytes = WAVS[sound as usize].get().cloned().unwrap_or_default();
     let mut wide: Vec<u16> = bytes.as_ref().iter().map(|b| *b as u16).collect();
     wide.push(0);
-    // PlaySoundW accepts an in-memory WAV when SND_MEMORY is set. `arc_ptr`
-    // keeps the immutable buffer alive for the async playback duration. The
-    // buffer lives for the process, so Stop/replace cannot free playing memory.
-    let arc_ptr = std::sync::Arc::into_raw(bytes) as *const u8 as usize;
-    // The cached Arc owns the audio; keeping the extra strong reference for
-    // the process lifetime avoids winmm reading freed memory asynchronously.
-    const SND_ASYNC: u32 = 0x0001;
+    // PlaySoundW with SND_MEMORY is synchronous: this already runs on the
+    // dedicated alarm thread, and Stop/replace on another thread interrupts
+    // playback. The WAV header gives the exact length; no async buffer race.
     const SND_NODEFAULT: u32 = 0x0002;
     const SND_MEMORY: u32 = 0x0004;
-    unsafe {
-        let _ = arc_ptr;
-        PlaySoundW(wide.as_ptr(), 0, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-    }
+    unsafe { PlaySoundW(wide.as_ptr(), 0, SND_MEMORY | SND_NODEFAULT); }
 }
 
 #[cfg(not(target_os = "windows"))]

@@ -613,6 +613,7 @@ fn paint_sheet(app: &mut MptApp, ui: &mut Ui, close_clicked: &mut bool) {
         // Mode updates in the idle surface now. A timer worker that has not yet
     // loaded its first shared snapshot reads the saved mode on first start.
         app.settings.timer_mode = mode;
+        app.live_settings.lock().unwrap_or_else(|e| e.into_inner()).timer_mode = mode;
         app.settings.save(&mut app.store.lock().unwrap_or_else(|e| e.into_inner()));
         if !active {
             let mut shared = app.shared.lock().unwrap_or_else(|e| e.into_inner());
